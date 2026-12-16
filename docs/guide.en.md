@@ -110,6 +110,10 @@ For 1.x assistant-message fallback, usage is attributed by `data.time.completed`
 
 ## Usage and metrics
 
+At startup, the server prepares the default seven-day view in the background. When you reopen the dashboard, it can show a timestamped preview for the same filters while it fetches fresh data. After a restart, eviction, or a switch to new filters, you may need to wait for the calculation. CSV exports always request a fresh calculation.
+
+For append-only Codex logs, parsing resumes after the last complete line. An unfinished line is read again on the next scan. If you manually edit the middle of a log, restart the server to force a full read.
+
 These metrics come from local logs and cannot establish remaining official plan quota. “Usage records” (`request_count` in the API) means the number of deduplicated nonzero token usage events, not all API requests. Zero-token events are excluded, consistent with existing Codex accounting. CSV exports use the same usage-event filter.
 
 ### Features
