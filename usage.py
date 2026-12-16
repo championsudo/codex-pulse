@@ -220,8 +220,12 @@ _ROLLOUT_GUARD_BYTES = 4096
 _ROLLOUT_READ_BYTES = 65536
 
 
-def _rollout_version(stat):
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+def _rollout_version(stat, *, path_lookup=False):
+    ctime = stat.st_ctime_ns
+    if path_lookup and os.name == "nt":
+        # Windows path stat can report creation time as ctime, unlike fstat.
+        ctime = getattr(stat, "st_birthtime_ns", ctime)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, ctime
 
 
 def _rollout_windows(stream, offset):
@@ -485,7 +489,8 @@ class UsageIndex:
                 version = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
                 if provider == "codex":
                     previous = self.rollout_checkpoints.get(path)
-                    if previous is None or _rollout_version(stat) != _rollout_version(previous.stat):
+                    if (previous is None or _rollout_version(stat, path_lookup=True)
+                            != _rollout_version(previous.stat, path_lookup=True)):
                         checkpoint = _read_rollout(path, previous)
                         self.rollout_checkpoints[path] = checkpoint
                         stat = checkpoint.stat
