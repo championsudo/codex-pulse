@@ -1,6 +1,7 @@
 """Read-only Codex rollout analytics. No prompts or responses leave the parser."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import sqlite3
 import threading
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -52,134 +54,256 @@ def signature(value):
     return tuple(value[k] for k in FIELDS)
 
 
-def parse_rollout(path):
-    """Keep only metadata, usage and timing. Tolerate a live, incomplete tail."""
-    meta = {}; entries = []; contexts = {}; completed = []; starts = {}; live_turns = {}
-    model = "unknown"; turn = None; malformed = 0
-    def activity(tid, ts, model_name=None):
-        live = live_turns.get(tid)
+class _Rollout:
+    """Fold each complete row into the metrics needed by the dashboard."""
+
+    def __init__(self, path, known_meta=None):
+        self.meta = {}
+        self.fallback_id = path.stem
+        self.known_meta = known_meta is not None
+        self.set_identity(known_meta or {})
+        self.model = "unknown"
+        self.turn = None
+        self.starts = {}
+        self.live_turns = {}
+        self.completed = []
+        self.events = []
+        self.unrecorded_context = []
+        self.has_modern = False
+        self.previous = usage({})
+        self.malformed = 0
+        self.resets = 0
+
+    def set_identity(self, meta):
+        self.sid = meta.get("id") or self.fallback_id
+        self.forked_at = stamp(meta.get("timestamp")) if meta.get("forked_from_id") else None
+
+    def activity(self, tid, ts, model=None):
+        live = self.live_turns.get(tid)
         if live is not None and ts is not None:
             live["activities"].append(ts)
-            if model_name:
-                live["model_contexts"].append((ts, model_name))
-    with Path(path).open("rb") as stream:
-        for raw in stream:
-            # Huge tool outputs and conversation text need not be deserialized.
-            head = raw[:200]
-            if not raw.endswith(b"\n"):
-                continue
-            if b'"response_item"' in head:
-                match = re.search(rb'^\s*\{\s*"timestamp"\s*:\s*"([^"\\]+)"', head)
-                if match:
-                    activity(turn, stamp(match[1].decode("ascii", errors="ignore")))
-                continue
-            if not any(x in head for x in (b'"session_meta"', b'"turn_context"', b'"token_usage_record"', b'"event_msg"', b'"item_completed"')):
-                continue
-            try:
-                e = json.loads(raw)
-                p = e.get("payload") or {}
-                if not isinstance(p, dict):
-                    continue
-                ts = stamp(e.get("timestamp"))
-                kind = e.get("type")
-                if kind == "session_meta" and not meta:
-                    meta = {k: p.get(k) for k in ("id", "timestamp", "source", "parent_thread_id", "forked_from_id")}
-                elif kind == "turn_context":
-                    turn = p.get("turn_id") or turn
-                    model = p.get("model") or model
-                    contexts[turn] = model
-                    activity(turn, ts, model)
-                elif kind == "token_usage_record" and ts is not None:
-                    raw_usage = p.get("usage")
-                    p["_context_input_known"] = isinstance(raw_usage, dict) and finite_number(raw_usage.get("input_tokens"), 0)
-                    p["usage"] = usage(raw_usage)
-                    entries.append(("modern", ts, p, model, p.get("turn_id") or turn))
-                    if not p.get("thread_id") or p["thread_id"] == meta.get("id"):
-                        activity(p.get("turn_id") or turn, ts, p.get("model") or model)
-                elif kind == "item_completed":
-                    activity(p.get("turn_id") or e.get("turn_id") or turn, ts)
-                elif kind == "event_msg":
-                    typ = p.get("type")
-                    if typ == "task_started":
-                        turn = p.get("turn_id") or f"legacy-{ts}"
-                        starts[turn] = ts or stamp(p.get("started_at"))
-                        started = stamp(p.get("started_at"))
-                        if started is None:
-                            started = ts
-                        live_turns[turn] = {"turn_id": turn, "started_at": started, "start_event_at": ts,
-                                            "activities": [], "model_contexts": [], "terminal_at": []}
-                        activity(turn, ts if ts is not None else started)
-                    elif typ == "task_complete":
-                        tid = p.get("turn_id") or turn
-                        if tid in live_turns:
-                            live_turns[tid]["terminal_at"].append(ts or stamp(p.get("completed_at")) or 0)
-                        end = ts or stamp(p.get("completed_at"))
-                        duration = p.get("duration_ms")
-                        if duration is None and tid in starts and end is not None and starts[tid] is not None:
-                            duration = (end - starts[tid]) * 1000
-                        if end is not None and finite_number(duration) and duration > 0:
-                            seconds = duration / 1000
-                            interval_start = end - seconds
-                            if finite_number(seconds) and seconds > 0 and finite_number(interval_start) and interval_start < end:
-                                ttft = p.get("time_to_first_token_ms")
-                                completed.append({"turn_id": tid, "timestamp": end, "seconds": seconds,
-                                                  "interval_start": interval_start, "started_at": starts.get(tid),
-                                                  "ttft_ms": ttft if finite_number(ttft, 0) else None})
-                    elif typ == "turn_aborted":
-                        tid = p.get("turn_id") or turn
-                        if tid in live_turns:
-                            live_turns[tid]["terminal_at"].append(ts or 0)
-                    elif typ == "token_count" and ts is not None and isinstance(p.get("info"), dict):
-                        for field in ("total_token_usage", "last_token_usage"):
-                            if isinstance(p["info"].get(field), dict):
-                                p["info"][field] = usage(p["info"][field])
-                        entries.append(("legacy", ts, p["info"], model, turn))
-                    activity(p.get("turn_id") or turn, ts)
-            except (ValueError, TypeError, KeyError, OverflowError):
-                malformed += 1
-    sid = meta.get("id") or Path(path).stem
-    # Modern records are the per-response ledger. Legacy counters in the SAME
-    # file may carry a different inherited baseline, so never combine them.
-    has_modern = any(entry[0] == "modern" for entry in entries)
-    previous = usage({}); events = []; resets = 0; unrecorded_context = []
-    created = stamp(meta.get("timestamp"))
-    for kind, ts, p, m, t in entries:
-        if kind == "modern":
-            owner = p.get("thread_id") or sid
-            u = usage(p.get("usage"))
-            rid = p.get("response_id")
-            key = ("response", rid) if rid else ("modern", owner, t, ts, signature(u))
+            if model:
+                live["model_contexts"].append((ts, model))
+
+    def append_usage(self, key, owner, tid, ts, model, counts, *, root=None, context_known=False):
+        self.events.append({"key": key, "thread_id": owner, "root_id": root, "turn_id": tid, "timestamp": ts,
+                            "model": model, "provider": "codex", "reasoning_known": True,
+                            "_context_input_known": context_known, **counts})
+
+    def modern(self, p, ts):
+        raw_usage = p.get("usage")
+        context_known = isinstance(raw_usage, dict) and finite_number(raw_usage.get("input_tokens"), 0)
+        counts = usage(raw_usage)
+        # Modern per-response usage supersedes all legacy counters in the file.
+        if not self.has_modern:
+            self.events.clear()
+            self.resets = 0
+            self.has_modern = True
+        tid = p.get("turn_id") or self.turn
+        owner = p.get("thread_id") or self.sid
+        rid = p.get("response_id")
+        key = ("response", rid) if rid else ("modern", owner, tid, ts, signature(counts))
+        model = p.get("model") or self.model
+        if counts["total_tokens"]:
+            self.append_usage(key, owner, tid, ts, model, counts, root=p.get("session_id"), context_known=context_known)
+        elif not context_known:
+            self.unrecorded_context.append((key, owner, tid, ts))
+        if not p.get("thread_id") or p["thread_id"] == self.meta.get("id"):
+            self.activity(tid, ts, model)
+
+    def legacy(self, info, ts):
+        raw_total = info.get("total_token_usage")
+        raw_last = info.get("last_token_usage")
+        total = usage(raw_total) if isinstance(raw_total, dict) else None
+        last = usage(raw_last) if isinstance(raw_last, dict) else None
+        if self.has_modern or total is None or signature(total) == signature(self.previous):
+            return
+        if total["total_tokens"] < self.previous["total_tokens"]:
+            self.resets += 1
+            counts = last or usage({})
         else:
-            if has_modern:
-                continue
-            if not isinstance(p.get("total_token_usage"), dict):
-                continue
-            total = usage(p["total_token_usage"])
-            if signature(total) == signature(previous):
-                continue
-            if total["total_tokens"] < previous["total_tokens"]:
-                resets += 1
-                u = usage(p.get("last_token_usage"))
-            else:
-                u = usage({k: max(0, total[k] - previous[k]) for k in FIELDS})
-            previous = total
-            # A fork can embed historical counters: use them as a baseline only.
-            if meta.get("forked_from_id") and created is not None and ts < created:
-                continue
-            owner = sid
-            key = ("legacy", ts, signature(total), signature(u))
-        if not u["total_tokens"]:
-            if kind == "modern" and not p.get("_context_input_known", False):
-                unrecorded_context.append((key, owner, t, ts))
+            counts = usage({k: max(0, total[k] - self.previous[k]) for k in FIELDS})
+        self.previous = total
+        # A fork can embed historical counters that only establish a baseline.
+        if counts["total_tokens"] and (self.forked_at is None or ts >= self.forked_at):
+            key = ("legacy", ts, signature(total), signature(counts))
+            self.append_usage(key, self.sid, self.turn, ts, info.get("model") or self.model, counts)
+
+    def event(self, p, ts):
+        typ = p.get("type")
+        if typ == "task_started":
+            self.turn = p.get("turn_id") or f"legacy-{ts}"
+            started = stamp(p.get("started_at"))
+            self.starts[self.turn] = ts or started
+            if started is None:
+                started = ts
+            self.live_turns[self.turn] = {"turn_id": self.turn, "started_at": started, "start_event_at": ts,
+                                         "activities": [], "model_contexts": [], "terminal_at": []}
+            self.activity(self.turn, ts if ts is not None else started)
+        elif typ == "task_complete":
+            tid = p.get("turn_id") or self.turn
+            end = ts or stamp(p.get("completed_at"))
+            if tid in self.live_turns:
+                self.live_turns[tid]["terminal_at"].append(end or 0)
+            duration = p.get("duration_ms")
+            if duration is None and self.starts.get(tid) is not None and end is not None:
+                duration = (end - self.starts[tid]) * 1000
+            if end is not None and finite_number(duration) and duration > 0:
+                seconds = duration / 1000
+                interval_start = end - seconds
+                if finite_number(seconds) and seconds > 0 and finite_number(interval_start) and interval_start < end:
+                    ttft = p.get("time_to_first_token_ms")
+                    self.completed.append({"turn_id": tid, "timestamp": end, "seconds": seconds,
+                                           "interval_start": interval_start, "started_at": self.starts.get(tid),
+                                           "ttft_ms": ttft if finite_number(ttft, 0) else None})
+        elif typ == "turn_aborted":
+            tid = p.get("turn_id") or self.turn
+            if tid in self.live_turns:
+                self.live_turns[tid]["terminal_at"].append(ts or 0)
+        elif typ == "token_count" and ts is not None and isinstance(p.get("info"), dict):
+            self.legacy(p["info"], ts)
+        self.activity(p.get("turn_id") or self.turn, ts)
+
+    def consume(self, raw):
+        # Huge tool outputs and conversation text need not be deserialized.
+        head = raw[:200]
+        if b'"response_item"' in head:
+            match = re.search(rb'^\s*\{\s*"timestamp"\s*:\s*"([^"\\]+)"', head)
+            if match:
+                self.activity(self.turn, stamp(match[1].decode("ascii", errors="ignore")))
+            return
+        if not any(x in head for x in (b'"session_meta"', b'"turn_context"', b'"token_usage_record"', b'"event_msg"', b'"item_completed"')):
+            return
+        try:
+            e = json.loads(raw)
+            p = e.get("payload") or {}
+            if not isinstance(p, dict):
+                return
+            ts = stamp(e.get("timestamp"))
+            kind = e.get("type")
+            if kind == "session_meta" and not self.meta:
+                self.meta = {k: p.get(k) for k in ("id", "timestamp", "source", "parent_thread_id", "forked_from_id")}
+                # Earlier usage may have used the fallback owner or a fork's inherited baseline.
+                if not self.known_meta and (self.events or self.unrecorded_context):
+                    return self.meta
+                self.set_identity(self.meta)
+            elif kind == "turn_context":
+                self.turn = p.get("turn_id") or self.turn
+                self.model = p.get("model") or self.model
+                self.activity(self.turn, ts, self.model)
+            elif kind == "token_usage_record" and ts is not None:
+                self.modern(p, ts)
+            elif kind == "item_completed":
+                self.activity(p.get("turn_id") or e.get("turn_id") or self.turn, ts)
+            elif kind == "event_msg":
+                self.event(p, ts)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            self.malformed += 1
+
+    def record(self):
+        meta = {**self.meta, "provider": "codex", "native_session_id": self.sid}
+        source = meta.get("source")
+        return {"id": self.sid, "meta": meta, "events": self.events, "completed": self.completed,
+                "live_turns": list(self.live_turns.values()), "is_subagent": isinstance(source, dict) and "subagent" in source,
+                "_context_unrecorded_usage": self.unrecorded_context, "malformed": self.malformed, "resets": self.resets}
+
+
+@dataclass
+class _RolloutCheckpoint:
+    rollout: _Rollout
+    stat: os.stat_result
+    offset: int
+    guard: bytes
+
+
+_ROLLOUT_GUARD_BYTES = 4096
+_ROLLOUT_READ_BYTES = 65536
+
+
+def _rollout_version(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _rollout_windows(stream, offset):
+    """Read the beginning and end of the consumed range."""
+    stream.seek(0)
+    prefix = stream.read(min(offset, _ROLLOUT_GUARD_BYTES))
+    if offset <= _ROLLOUT_GUARD_BYTES:
+        return prefix, prefix
+    stream.seek(offset - _ROLLOUT_GUARD_BYTES)
+    return prefix, stream.read(_ROLLOUT_GUARD_BYTES)
+
+
+def _rollout_guard(prefix, boundary):
+    guard = hashlib.blake2b(prefix, digest_size=16)
+    guard.update(boundary)
+    return guard.digest()
+
+
+def _read_rollout_lines(stream, rollout, offset, end, prefix=b"", boundary=b""):
+    stream.seek(offset)
+    partial = bytearray()
+    recent = boundary
+    while offset < end:
+        chunk = stream.read(min(end - offset, _ROLLOUT_READ_BYTES))
+        if not chunk:
+            raise OSError("Rollout truncated while reading")
+        offset += len(chunk)
+        prefix += chunk[:_ROLLOUT_GUARD_BYTES - len(prefix)]
+        prior = recent
+        recent = (prior + chunk[-_ROLLOUT_GUARD_BYTES:])[-_ROLLOUT_GUARD_BYTES:]
+        lines = chunk.split(b"\n")
+        if len(lines) == 1:
+            partial.extend(chunk)
             continue
-        events.append({"key": key, "thread_id": owner, "root_id": p.get("session_id") if kind == "modern" else None, "turn_id": t, "timestamp": ts,
-                       "model": p.get("model") or m, "provider": "codex", "reasoning_known": True,
-                       "_context_input_known": kind == "modern" and p.get("_context_input_known", False), **u})
-    meta.update(provider="codex", native_session_id=sid)
-    source = meta.get("source")
-    return {"id": sid, "meta": meta, "events": events, "completed": completed, "live_turns": list(live_turns.values()),
-            "is_subagent": isinstance(source, dict) and "subagent" in source,
-            "_context_unrecorded_usage": unrecorded_context, "malformed": malformed, "resets": resets}
+        # Derive the fingerprint from the bytes we actually parse. A separate
+        # read after parsing could see bytes from a concurrent rewrite instead.
+        complete = len(chunk) - len(lines[-1])
+        boundary = (prior + chunk[max(0, complete - _ROLLOUT_GUARD_BYTES):complete])[-_ROLLOUT_GUARD_BYTES:]
+        if partial:
+            partial.extend(lines[0])
+            lines[0] = partial
+        for raw in lines[:-1]:
+            late_meta = rollout.consume(raw)
+            if late_meta is not None:
+                return None, None, late_meta
+        partial = bytearray(lines[-1])
+    offset -= len(partial)
+    return offset, _rollout_guard(prefix[:offset], boundary), None
+
+
+def _read_rollout(path, previous=None):
+    with path.open("rb", buffering=0) as stream:
+        stat = os.fstat(stream.fileno())
+        resume = None
+        if (previous and stat.st_dev == previous.stat.st_dev and stat.st_ino == previous.stat.st_ino
+                and stat.st_size > previous.stat.st_size):
+            prefix, boundary = _rollout_windows(stream, previous.offset)
+            if _rollout_guard(prefix, boundary) == previous.guard:
+                resume = previous.offset
+        if resume is None:
+            rollout = _Rollout(path)
+            offset, guard, late_meta = _read_rollout_lines(stream, rollout, 0, stat.st_size)
+        else:
+            rollout = previous.rollout
+            offset, guard, late_meta = _read_rollout_lines(stream, rollout, resume, stat.st_size, prefix, boundary)
+        if late_meta is not None:
+            rollout = _Rollout(path, late_meta)
+            offset, guard, _ = _read_rollout_lines(stream, rollout, 0, stat.st_size)
+            if rollout.meta != late_meta:
+                raise OSError("Rollout metadata changed while reading")
+        after = os.fstat(stream.fileno())
+        if _rollout_version(after) != _rollout_version(stat):
+            if after.st_size <= stat.st_size or (
+                resume is not None and _rollout_guard(*_rollout_windows(stream, resume)) != previous.guard
+            ):
+                raise OSError("Rollout changed while reading")
+        return _RolloutCheckpoint(rollout, stat, offset, guard)
+
+
+def parse_rollout(path):
+    """Keep only metadata, usage and timing. Tolerate a live, incomplete tail."""
+    return _read_rollout(Path(path)).rollout.record()
 
 
 def blank():
@@ -335,6 +459,7 @@ class UsageIndex:
         self.zcode_log_dir = (self.zcode_db.parent.parent / "log" if self.zcode_db.parent.name == "db" and self.zcode_db.parent.parent.name == "cli" else None) if zcode_db else self.zcode_home / "cli" / "log"
         self.paseo_associations = {}
         self.cache = {}
+        self.rollout_checkpoints = {}
         self.zcode_live_cache = {}
         self.lock = threading.Lock()
         self.last_scan = 0
@@ -356,13 +481,23 @@ class UsageIndex:
         for path, provider in files:
             present.add(path)
             try:
-                stat = path.stat(); version = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
-                if path not in self.cache or self.cache[path][0] != version:
-                    self.cache[path] = (version, parse_rollout(path) if provider == "codex" else parse_claude(path))
+                stat = path.stat()
+                version = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+                if provider == "codex":
+                    previous = self.rollout_checkpoints.get(path)
+                    if previous is None or _rollout_version(stat) != _rollout_version(previous.stat):
+                        checkpoint = _read_rollout(path, previous)
+                        self.rollout_checkpoints[path] = checkpoint
+                        stat = checkpoint.stat
+                        self.cache[path] = ((stat.st_size, stat.st_mtime_ns, stat.st_ino), checkpoint.rollout.record())
+                elif path not in self.cache or self.cache[path][0] != version:
+                    self.cache[path] = (version, parse_claude(path))
             except (OSError, ValueError, TypeError) as exc:
                 self.cache.pop(path, None)
+                self.rollout_checkpoints.pop(path, None)
                 warnings.append(f"有代理日志无法读取（{type(exc).__name__}），统计可能不完整。")
         self.cache = {p: v for p, v in self.cache.items() if p in present}
+        self.rollout_checkpoints = {p: v for p, v in self.rollout_checkpoints.items() if p in present}
         # Reopen read-only every scan so WAL updates and replacements remain visible.
         if self.opencode_db.exists():
             records, notices = parse_opencode(self.opencode_db); warnings.extend(notices)

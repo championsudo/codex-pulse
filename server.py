@@ -10,8 +10,11 @@ import json
 import os
 import sys
 import webbrowser
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from pathlib import Path
+from threading import Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -20,6 +23,20 @@ from usage import UsageIndex
 ROOT = Path(__file__).resolve().parent
 ASSETS = {"/": ("index.html", "text/html"), "/index.html": ("index.html", "text/html"),
           "/app.js": ("app.js", "text/javascript"), "/style.css": ("style.css", "text/css")}
+STATS_DEFAULTS = {"days": "7", "scope": "task", "model": "all", "provider": "all", "origin": "all"}
+PREVIEW_MAX_ENTRIES = 8
+PREVIEW_MAX_BYTES = 32 * 1024 * 1024
+
+
+def stats_options(query):
+    options = {key: query[key][0] if key in query else default for key, default in STATS_DEFAULTS.items()}
+    if options["days"] == "custom":
+        options.update(start=query.get("start", [None])[0], end=query.get("end", [None])[0])
+    return options
+
+
+def json_bytes(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
 
 
 def csv_safe(value):
@@ -68,6 +85,56 @@ class Server(ThreadingHTTPServer):
     def __init__(self, port, index):
         super().__init__(("127.0.0.1", port), Handler)
         self.index = index
+        self.preview_lock = Lock()
+        self.previews = OrderedDict()
+        self.preview_bytes = 0
+        self.stats_generation = count(1)
+        self.stats_inflight = {}
+
+    def preview(self, options):
+        key = tuple(options.items())
+        with self.preview_lock:
+            return self.previews.get(key)
+
+    def stats(self, options):
+        key = tuple(options.items())
+        with self.preview_lock:
+            generation = next(self.stats_generation)
+            active, published = self.stats_inflight.get(key, (0, 0))
+            self.stats_inflight[key] = active + 1, published
+        body = None
+        try:
+            body = json_bytes(self.index.snapshot(**options))
+            return body
+        finally:
+            with self.preview_lock:
+                active, published = self.stats_inflight[key]
+                if body is not None and generation > published:
+                    self.store_preview(key, body)
+                    published = generation
+                # Retain ordering until even the oldest overlapping request finishes.
+                if active > 1:
+                    self.stats_inflight[key] = active - 1, published
+                else:
+                    del self.stats_inflight[key]
+
+    def store_preview(self, key, body):
+        previous = self.previews.pop(key, None)
+        if previous is not None:
+            self.preview_bytes -= len(previous)
+        if len(body) > PREVIEW_MAX_BYTES:
+            return
+        self.previews[key] = body
+        self.preview_bytes += len(body)
+        while len(self.previews) > PREVIEW_MAX_ENTRIES or self.preview_bytes > PREVIEW_MAX_BYTES:
+            _, removed = self.previews.popitem(last=False)
+            self.preview_bytes -= len(removed)
+
+    def warm_stats(self):
+        try:
+            self.stats(stats_options({}))
+        except Exception as exc:
+            print(f"统计预热失败：{type(exc).__name__}", file=sys.stderr)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -93,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(content)
 
     def json(self, value, status=200):
-        self.send(status, json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
+        self.send(status, json_bytes(value))
 
     def do_HEAD(self):
         self.do_GET()
@@ -114,17 +181,20 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(url.query, keep_blank_values=True)
                 options = {key: query[key][0] for key in ("scope", "model", "provider", "origin") if key in query}
                 return self.json(self.server.index.live_snapshot(**options))
-            if url.path in ("/api/stats", "/api/export.csv"):
+            if url.path in ("/api/stats", "/api/stats/preview", "/api/export.csv"):
                 query = parse_qs(url.query, keep_blank_values=True)
-                options = {key: query[key][0] for key in ("days", "scope", "model", "start", "end", "provider", "origin") if key in query}
+                options = stats_options(query)
+                if url.path == "/api/stats/preview":
+                    body = self.server.preview(options)
+                    return self.send(200, body) if body is not None else self.send(204, b"")
+                if url.path == "/api/stats":
+                    return self.send(200, self.server.stats(options))
                 export_type = query.get("type", ["sessions"])[0]
-                if url.path == "/api/export.csv" and export_type not in ("sessions", "daily", "turns"):
+                if export_type not in ("sessions", "daily", "turns"):
                     raise ValueError("导出类型必须为 sessions、daily 或 turns")
-                if url.path == "/api/export.csv" and export_type == "turns":
+                if export_type == "turns":
                     options["turn_limit"] = None  # CSV includes every matching turn, not the UI's last 100.
                 data = self.server.index.snapshot(**options)
-                if url.path == "/api/stats":
-                    return self.json(data)
                 return self.send(200, export_csv(data, export_type), "text/csv", {"Content-Disposition": f'attachment; filename="codex-{export_type}.csv"'})
             if url.path in ASSETS:
                 filename, mime = ASSETS[url.path]
@@ -183,6 +253,7 @@ def main():
         return 1
     url = f"http://127.0.0.1:{args.port}"
     print(f"Codex Pulse 已启动：{url}\n数据源：{index.home}\n时区：{index.tz} · 实时监控每 10 秒 / 历史统计每 15 秒刷新 · Ctrl+C 停止", flush=True)
+    Thread(target=server.warm_stats, name="stats-warmup", daemon=True).start()
     if args.open:
         webbrowser.open(url)
     try:
