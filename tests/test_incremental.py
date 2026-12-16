@@ -51,6 +51,10 @@ def count_reads(path, before_read=None, after_read=None):
 
 
 class IncrementalTests(RolloutTestCase):
+    def setUp(self):
+        super().setUp()
+        self.home = self.index.home
+
     def scan(self, path):
         self.index.last_scan = 0
         with self.index.lock:
