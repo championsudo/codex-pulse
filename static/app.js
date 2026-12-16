@@ -23,7 +23,7 @@ const known = (value) => value !== null && value !== undefined && Number.isFinit
 const speed = (value) => known(value) ? Number(value).toFixed(1) : '—';
 const average = (item) => item.average_turn_tps ?? item.output_tps;
 const samples = (item) => Array.isArray(item.speed_samples) ? item.speed_samples.length : n(item.speed_samples);
-const state = { data: null, applied: null, days: '7', scope: 'task', model: 'all', provider: 'all', origin: 'all', start: '', end: '', search: '', sort: 'tokens', numberFormat: 'compact', chartMetric: 'total', speedMetric: 'average_turn_tps', speedModel: 'follow', factorModel: null, hourMetric: 'total_tokens', modelMetric: 'total', autoRefresh: true, expanded: new Set(), expandedTurns: new Set(), requestId: 0, controller: null, loading: false, draftDates: false };
+const state = { data: null, applied: null, preview: false, days: '7', scope: 'task', model: 'all', provider: 'all', origin: 'all', start: '', end: '', search: '', sort: 'tokens', numberFormat: 'compact', chartMetric: 'total', speedMetric: 'average_turn_tps', speedModel: 'follow', factorModel: null, hourMetric: 'total_tokens', modelMetric: 'total', autoRefresh: true, expanded: new Set(), expandedTurns: new Set(), requestId: 0, controller: null, loading: false, draftDates: false };
 const live = { data: null, requestId: 0, controller: null, loading: false, error: '', nodes: new Map() };
 try {
   const saved = JSON.parse(localStorage.getItem('codex-pulse-preferences-v2') || '{}');
@@ -52,11 +52,11 @@ function compact(value) {
 }
 function amount(value) { return state.numberFormat === 'exact' ? exact(value) : compact(value); }
 function percent(value) { return `${Math.max(0, Math.min(100, n(value) * 100)).toFixed(1)}%`; }
-function dateTime(value) {
+function dateTime(value, showSeconds = false) {
   if (!value) return '—';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
-  try { return new Intl.DateTimeFormat('zh-CN', { timeZone: state.data?.timezone || undefined, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(date); }
+  try { return new Intl.DateTimeFormat('zh-CN', { timeZone: state.data?.timezone || undefined, year: showSeconds ? 'numeric' : undefined, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: showSeconds ? '2-digit' : undefined, hour12: false }).format(date); }
   catch { return date.toLocaleString('zh-CN'); }
 }
 function duration(seconds) {
@@ -91,7 +91,8 @@ function filtersLabel(filters = {}, range) {
 }
 function renderContext(data) {
   const filters = state.applied;
-  text('active-filters', filtersLabel(filters, data.range));
+  const preview = state.preview ? `缓存预览（可能已过期，生成于 ${dateTime(data.generated_at, true)}） · ` : '';
+  text('active-filters', preview + filtersLabel(filters, data.range));
   text('scope-description', `${scopes[filters.scope]?.description || '按当前统计对象筛选'} · Paseo 关联按整个会话分类，含恢复或接管的历史记录`);
   text('sessions-scope-note', `${scopes[filters.scope]?.description || ''}。点击名称查看详情。`);
   const available = [...new Set(data.filters?.available_models || (data.models || []).map((m) => m.model))].filter(Boolean);
@@ -109,7 +110,12 @@ function renderContext(data) {
 }
 function updateExport() {
   const link = $('export-button');
-  if (!state.data || !state.applied) { link.removeAttribute('href'); link.setAttribute('aria-disabled', 'true'); return; }
+  if (!state.data || state.preview) {
+    link.removeAttribute('href');
+    link.setAttribute('aria-disabled', 'true');
+    link.title = state.preview ? '统计更新后可导出 CSV' : '';
+    return;
+  }
   const params = queryParams(state.applied);
   params.set('type', $('export-type').value);
   link.href = `/api/export.csv?${params}`;
@@ -528,7 +534,32 @@ function validDates() {
   }
   return true;
 }
-async function loadData() {
+function validStats(data) {
+  return data?.summary && Array.isArray(data.sessions) && Array.isArray(data.daily);
+}
+function renderStatsTimestamp() {
+  const label = state.preview ? '缓存生成于' : '最近更新';
+  const timestamp = dateTime(state.data.generated_at || new Date().toISOString(), state.preview);
+  text('updated-at', `${label} ${timestamp}${state.autoRefresh ? '' : ' · 自动刷新已暂停'}`);
+}
+function applyStats(data, requested, preview = false) {
+  state.data = data;
+  state.applied = { ...requested, scope: data.filters?.scope || requested.scope, model: data.filters?.model || requested.model, provider: data.filters?.provider || requested.provider, origin: data.filters?.origin || requested.origin };
+  state.preview = preview;
+  renderAll();
+  renderStatsTimestamp();
+}
+async function loadPreview(params, requested, requestId, signal) {
+  try {
+    const response = await fetch(`/api/stats/preview?${params}`, { cache: 'no-store', signal });
+    if (response.status !== 200) return;
+    const data = await response.json();
+    if (!signal.aborted && requestId === state.requestId && !state.data && validStats(data) && data.generated_at) {
+      applyStats(data, requested, true);
+    }
+  } catch { /* The regular stats request reports any refresh failure. */ }
+}
+async function loadData({ preview = false } = {}) {
   if (!validDates()) return;
   const requested = selection();
   const requestId = ++state.requestId;
@@ -542,29 +573,29 @@ async function loadData() {
   $('refresh-button').disabled = true;
   $('refresh-button').setAttribute('aria-busy', 'true');
   const timeout = setTimeout(() => controller.abort(), 45000);
+  const params = queryParams(requested);
+  const previewRequest = preview ? loadPreview(params, requested, requestId, controller.signal) : null;
   try {
-    const response = await fetch(`/api/stats?${queryParams(requested)}`, { cache: 'no-store', signal: controller.signal });
+    const response = await fetch(`/api/stats?${params}`, { cache: 'no-store', signal: controller.signal });
     if (!response.ok) {
       let message = `HTTP ${response.status}`;
       try { const problem = await response.json(); message = problem.error || message; } catch { /* Non-JSON error. */ }
       throw new Error(message);
     }
     const data = await response.json();
-    if (!data?.summary || !Array.isArray(data.sessions) || !Array.isArray(data.daily)) throw new Error('数据格式不完整');
+    if (!validStats(data)) throw new Error('数据格式不完整');
     if (requestId !== state.requestId) return;
-    state.data = data;
-    state.applied = { ...requested, scope: data.filters?.scope || requested.scope, model: data.filters?.model || requested.model, provider: data.filters?.provider || requested.provider, origin: data.filters?.origin || requested.origin };
+    if (previewRequest) controller.abort();
+    applyStats(data, requested);
     state.draftDates = false;
     $('error-banner').hidden = true;
     text('connection-status', state.autoRefresh ? '已连接 · 自动刷新' : '已连接 · 刷新已暂停');
     $('status-dot').classList.remove('offline');
-    renderAll();
-    text('updated-at', `最近更新 ${dateTime(data.generated_at || new Date().toISOString())}${state.autoRefresh ? '' : ' · 自动刷新已暂停'}`);
   } catch (error) {
     if (requestId !== state.requestId) return;
     text('connection-status', '连接暂时中断');
     $('status-dot').classList.add('offline');
-    const saved = state.data ? `当前仍展示：${filtersLabel(state.applied, state.data.range)}。导出也使用此数据筛选。` : '尚未成功读取数据。';
+    const saved = state.preview ? '当前仍展示缓存预览。' : state.data ? `当前仍展示：${filtersLabel(state.applied, state.data.range)}。导出也使用此数据筛选。` : '';
     text('error-banner', `更新失败。${saved}请确认本地服务正在运行；检查启动终端是否已退出或关闭，并重新运行启动脚本后点击刷新。${error.name === 'AbortError' ? '读取超时，首次载入大量日志可能需要更长时间。' : `（${error.message}）`}`);
     $('error-banner').hidden = false;
     if (!state.data) {
@@ -580,7 +611,8 @@ async function loadData() {
       $('metrics').setAttribute('aria-busy', 'false');
     }
   } finally {
-    clearTimeout(timeout);
+    if (previewRequest) previewRequest.then(() => clearTimeout(timeout));
+    else clearTimeout(timeout);
     if (requestId === state.requestId) {
       state.loading = false;
       $('pending-status').hidden = true;
@@ -590,15 +622,19 @@ async function loadData() {
     }
   }
 }
-function showDateDraft() {
+function cancelDataRequest() {
+  ++state.requestId;
+  state.controller?.abort();
   if (state.loading) {
-    ++state.requestId;
-    state.controller?.abort();
     state.loading = false;
+    $('pending-status').hidden = true;
     $('refresh-button').classList.remove('loading');
     $('refresh-button').disabled = false;
     $('refresh-button').setAttribute('aria-busy', 'false');
   }
+}
+function showDateDraft() {
+  cancelDataRequest();
   state.draftDates = true;
   $('pending-status').hidden = false;
   text('pending-status', '选择日期后点击应用');
@@ -642,26 +678,18 @@ $('refresh-button').addEventListener('click', () => { loadLive(); if (state.draf
 $('auto-refresh').addEventListener('change', (event) => {
   state.autoRefresh = event.target.checked;
   savePreferences();
-  if (state.data && !$('status-dot').classList.contains('offline')) text('connection-status', state.autoRefresh ? '已连接 · 自动刷新' : '已连接 · 刷新已暂停');
-  if (state.data) text('updated-at', `最近更新 ${dateTime(state.data.generated_at)}${state.autoRefresh ? '' : ' · 自动刷新已暂停'}`);
+  if (state.data && !state.preview && !$('status-dot').classList.contains('offline')) text('connection-status', state.autoRefresh ? '已连接 · 自动刷新' : '已连接 · 刷新已暂停');
+  if (state.data) renderStatsTimestamp();
   if (state.autoRefresh) {
     if (!document.hidden) { loadLive(); if (!state.loading && !state.draftDates) loadData(); }
   } else {
     cancelLiveRequest();
-    if (state.loading) {
-      ++state.requestId;
-      state.controller?.abort();
-      state.loading = false;
-      $('pending-status').hidden = true;
-      $('refresh-button').classList.remove('loading');
-      $('refresh-button').disabled = false;
-      $('refresh-button').setAttribute('aria-busy', 'false');
-    }
+    cancelDataRequest();
   }
   renderLiveStatus();
 });
 $('export-type').addEventListener('change', updateExport);
-$('export-button').addEventListener('click', (event) => { if (!state.data) event.preventDefault(); });
+$('export-button').addEventListener('click', (event) => { if (!state.data || state.preview) event.preventDefault(); });
 $('search-input').addEventListener('input', (event) => { state.search = event.target.value; if (state.data) renderSessions(); });
 $('sort-select').addEventListener('change', (event) => { state.sort = event.target.value; savePreferences(); if (state.data) renderSessions(); });
 $('sessions-body').addEventListener('click', (event) => {
@@ -699,5 +727,5 @@ document.addEventListener('visibilitychange', () => {
 });
 setInterval(() => { if (!document.hidden && state.autoRefresh && !state.loading && !state.draftDates) loadData(); }, 15000);
 setInterval(() => { if (!document.hidden && state.autoRefresh && !live.loading) loadLive(); }, 10000);
-loadData();
+loadData({ preview: true });
 loadLive();
