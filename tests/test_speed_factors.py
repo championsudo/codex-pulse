@@ -224,7 +224,12 @@ print(json.dumps({'data':d,'csv':[export_csv(d,k).decode('utf-8-sig') for k in (
         for root in (baseline,candidate):
             env={**os.environ,'PYTHONDONTWRITEBYTECODE':'1','PYTHONPATH':str(root)}
             outputs.append(subprocess.check_output([sys.executable,'-c',script,str(self.home)],cwd=root,env=env,text=True))
-        self.assertEqual(json.loads(outputs[0]),json.loads(outputs[1]))
+        expected, actual = map(json.loads, outputs)
+        # This fixture contains a single main-thread response and a copied history.
+        today = expected["data"]["daily"][-1]
+        expected["data"]["summary"].update(today_cached_input_tokens=today["cached_input_tokens"],
+            today_all_tokens=today["total_tokens"], today_all_cached_input_tokens=today["cached_input_tokens"])
+        self.assertEqual(expected, actual)
 
     def test_all_legacy_input_is_unknown(self):
         row=legacy(tokens(100,10)); row['payload']['turn_id']='t'

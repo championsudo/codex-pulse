@@ -65,6 +65,26 @@ class LiveFixture(RolloutTestCase):
 
 
 class LiveMetricsTests(LiveFixture):
+    def test_partial_multibyte_title_keeps_latest_valid_title(self):
+        self.write_live()
+        index = self.home / "session_index.jsonl"
+        entry = {"id": "main", "updated_at": at(-20), "thread_name": "Latest title"}
+        index.write_bytes(json.dumps(entry).encode() + b'\n{"id":"main","thread_name":"\xe5\xad')
+        self.assertEqual(self.live()["threads"][0]["title"], "Latest title")
+        self.assertEqual(self.snapshot()["sessions"][0]["title"], "Latest title")
+
+    def test_missing_parent_log_still_uses_its_paseo_title(self):
+        self.write_live("child", parent="parent")
+        link = self.home / "paseo/agents/link.json"
+        link.parent.mkdir(parents=True)
+        link.write_text(json.dumps({"provider": "codex", "persistence": {"sessionId": "parent"},
+                                    "title": "Renamed parent"}))
+        child, = self.live(origin="paseo")["threads"]
+        self.assertEqual(child["root_title"], "Renamed parent")
+        group, = self.snapshot(origin="paseo")["sessions"]
+        self.assertEqual(group["title"], "Renamed parent")
+        self.assertNotEqual(child["title"], child["root_title"])
+
     def test_empty_home_has_no_invented_active_thread_or_speed(self):
         data = self.live()
         self.assertEqual(data["threads"], [])
@@ -220,6 +240,14 @@ class LiveMetricsTests(LiveFixture):
         self.assertIsNone(selected["average_tps"])
         self.assertEqual(selected["rolling_tps"], 5)
         self.assertEqual(self.live(model="absent")["threads"], [])
+
+    def test_model_change_before_next_usage_does_not_extend_previous_model_average(self):
+        self.write("main.jsonl", [meta(), started(), context(model="model-a"),
+            counted("a", 120, -90), context(model="model-b", seconds=-40)])
+        self.assertIsNone(self.live(model="model-a")["threads"][0]["average_tps"])
+        waiting, = self.live(model="model-b")["threads"]
+        self.assertEqual(waiting["request_count"], 0)
+        self.assertIsNone(waiting["average_tps"])
 
     def test_previous_turn_model_does_not_make_current_turn_mixed(self):
         self.write("main.jsonl", [meta(), started("old", -200),

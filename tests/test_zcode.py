@@ -114,6 +114,11 @@ class ZCodeTests(unittest.TestCase):
         self.assertNotIn(SECRET,json.dumps(data)); self.assertNotIn(SECRET,json.dumps(list(self.index.cache.values())))
         self.assertEqual(self.snapshot(provider='zcode')['summary']['total_tokens'],0)
 
+    def test_malformed_event_type_does_not_break_live_activity(self):
+        self.write_log([self.log('turn.started', 0), self.log({"bad": True}, 1),
+                        self.log('model.request.started', 5, modelId='model-a')])
+        self.assertEqual(self.live()['threads'][0]['model'], 'model-a')
+
     def test_live_log_only_paseo_title_updates_and_falls_back(self):
         self.write_log([self.log('turn.started',0)])
         path=self.root/'paseo'/'agents'/'link.json'; path.parent.mkdir(parents=True)

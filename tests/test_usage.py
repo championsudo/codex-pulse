@@ -194,6 +194,30 @@ class ParserTests(RolloutTestCase):
 
 
 class AggregateTests(RolloutTestCase):
+    def test_bad_codex_rows_do_not_disable_legacy_or_break_other_threads(self):
+        broken = []
+        for key in ("response_id", "model", "thread_id", "turn_id", "session_id"):
+            bad = modern("bad", tokens(1, 2))
+            bad["payload"][key] = {"unexpected": True}
+            broken.append(bad)
+        self.write("main.jsonl", [
+            meta(), legacy(tokens(1000, 20)), ["event_msg"],
+            modern("bad", None), modern("bad", []), modern("bad", tokens(1, 2), at=-1e30),
+            *broken, legacy(tokens(2000, 40))])
+        self.write("other.jsonl", [meta("other"), modern("good", tokens(50, 5), sid="other")])
+        data = self.snapshot()
+        self.assertEqual(data["summary"]["total_tokens"], 2095)
+        self.assertEqual(data["summary"]["request_count"], 3)
+        self.assertTrue(data["source"]["warnings"])
+        self.assertTrue(self.index.live_snapshot(now=NOW)["warnings"])
+
+    def test_equal_legacy_counters_are_distinct_between_threads_only(self):
+        self.write("a.jsonl", [meta("a"), legacy(tokens(100, 10))])
+        self.write("copy.jsonl", [meta("a"), legacy(tokens(100, 10))], folder="archived_sessions")
+        self.write("b.jsonl", [meta("b"), legacy(tokens(100, 10))])
+        s = self.snapshot()["summary"]
+        self.assertEqual((s["total_tokens"], s["request_count"], s["session_count"]), (220, 2, 2))
+
     def test_response_id_deduplicates_copied_history_across_files(self):
         original = modern("shared-response", tokens(100, 50))
         self.write("parent.jsonl", [meta(), original])
@@ -220,6 +244,65 @@ class AggregateTests(RolloutTestCase):
         self.assertEqual(daily["2026-10-21"]["total_tokens"], 12)
         self.assertEqual(daily["2026-10-22"]["total_tokens"], 24)
         self.assertEqual(snapshot["summary"]["today_tokens"], 24)
+        self.assertEqual(snapshot["summary"]["today_all_tokens"], 24)
+
+    def test_model_menus_follow_scoped_token_totals_before_model_filter(self):
+        rows = [meta()]
+        for tid, model, count, day in [('1', 'a', 500, 21), ('2', 'b', 20, 22),
+                                        ('3', 'b', 30, 22), ('4', 'z', 100, 22),
+                                        ('5', 'c', 50, 22)]:
+            at = f"2026-10-{day}T02:00:00Z"
+            entry = modern(tid, tokens(count, 0), turn=tid, at=at)
+            entry["payload"]["model"] = model
+            rows.extend([entry, complete(tid, 1000, at=at)])
+        self.write("rank.jsonl", rows)
+        today = self.snapshot(days="1")
+        expected = ["z", "b", "c", "a"]
+        self.assertEqual(today["filters"]["available_models"], expected)
+        self.assertEqual([g["model"] for g in today["speed_factors"]["groups"]], expected[:3])
+        self.assertEqual(self.snapshot(days="1", model="b")["filters"]["available_models"], expected)
+        self.assertEqual(self.snapshot(model="z")["filters"]["available_models"], ["a", "z", "b", "c"])
+        self.assertEqual(self.snapshot(provider="claude")["filters"]["available_models"], [])
+
+    def test_today_cache_follows_filters_even_outside_selected_dates(self):
+        def entry(rid, model, day, counts):
+            e = modern(rid, counts, at=f"2026-10-{day}T01:00:00Z")
+            e["payload"]["model"] = model
+            return e
+        self.write("usage.jsonl", [
+            meta(), entry("old", "a", 21, tokens(100, 10, cached=90, reasoning=8)),
+            entry("now", "a", 22, tokens(50, 6, cached=40, reasoning=3)),
+            entry("other", "b", 22, tokens(70, 10, cached=60))])
+        data = self.snapshot(days="custom", start="2026-10-21", end="2026-10-21", model="a")
+        s = data["summary"]
+        self.assertEqual((s["today_tokens"], s["today_cached_input_tokens"]), (56, 40))
+        self.assertEqual((s["today_all_tokens"], s["today_all_cached_input_tokens"]), (136, 100))
+        self.assertEqual(s["total_tokens"] - s["cached_input_tokens"], 20)
+        self.assertEqual(s["uncached_input_tokens"] + s["output_tokens"], 20)
+        self.assertEqual(s["total_tokens"], 110)
+        today = self.snapshot(days="1")["summary"]
+        self.assertEqual(today["today_cached_input_tokens"], today["cached_input_tokens"])
+        self.assertEqual(today["today_tokens"], today["total_tokens"])
+        self.assertEqual(today["today_tokens"] - today["today_cached_input_tokens"], 36)
+        empty = self.snapshot(model="missing")["summary"]
+        self.assertEqual((empty["today_tokens"], empty["today_cached_input_tokens"]), (0, 0))
+
+    def test_today_all_survives_empty_filters_and_counts_each_response_once(self):
+        response = modern("shared", tokens(100, 12, cached=80))
+        self.write("main.jsonl", [meta(), response,
+            modern("future", tokens(500, 10), at="2026-10-22T12:01:00Z")])
+        self.write("copy.jsonl", [meta("copy"), response])
+        self.write("review.jsonl", [meta("review", source={"subagent": {"other": "guardian"}}),
+            modern("approval", tokens(20, 3, cached=15), sid="review")])
+        for filters in ({"model": "gemini-4-neon"}, {"provider": "antigravity"},
+                        {"origin": "orca"}, {"scope": "agent"}):
+            with self.subTest(filters=filters):
+                stats = self.snapshot(days="1", **filters)
+                s = stats["summary"]
+                self.assertEqual((s["today_tokens"], s["total_tokens"], stats["daily"][0]["total_tokens"]), (0, 0, 0))
+                self.assertEqual((s["today_all_tokens"], s["today_all_cached_input_tokens"]), (135, 95))
+        self.assertEqual(self.snapshot(days="1")["summary"]["today_tokens"], 112)
+        self.assertEqual(self.snapshot(days="1", scope="all")["summary"]["total_tokens"], 135)
 
     def test_speed_is_duration_weighted_and_excludes_unfinished_turn(self):
         self.write("speed.jsonl", [

@@ -14,6 +14,10 @@ env/
 opencode/
 .opencode/
 .zcode/
+.gemini/
+.config/orca/
+.config/orca-claude/
+agy-sessions/
 auth.json
 credentials.json
 .credentials.json

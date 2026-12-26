@@ -13,9 +13,12 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from functools import cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from providers import PROVIDERS, identity, parse_claude, parse_opencode, parse_zcode, parse_zcode_live, paseo_links
+from providers import PROVIDERS, identity, model_group, parse_claude, parse_opencode, parse_zcode, parse_zcode_live, paseo_links, orca_links, timestamp as stamp
+from gemini import parse_gemini
+from agy_parser import merge_mirrors, parse_antigravity, timing_db
 
 FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
 SPEED_NOTE = ("平均轮次速度 = 已完成轮次的输出 token 总和 ÷ 轮次耗时之和；合计吞吐 = 同一批轮次的输出 token 总和 ÷ 时间区间并集秒数。"
@@ -25,19 +28,27 @@ SPEED_NOTE = ("平均轮次速度 = 已完成轮次的输出 token 总和 ÷ 轮
               "首 Token 等待取日志中的轮次级记录，不等同于每次请求的延迟。")
 SCOPES = {"task": "主对话与子代理（不含自动审批）", "all": "全部线程（含自动审批）",
           "main": "仅主对话", "agent": "仅子代理", "review": "仅自动审批"}
+CODEX_CLIENTS = {
+    "codex_tui": "cli", "codex_cli": "cli", "codex_exec": "exec",
+    "codex_desktop": "desktop", "codex_vscode": "vscode", "vscode": "vscode",
+    "orca_desktop": "orca",
+}
+
+
+def codex_client(originator, source):
+    """Keep a known client label only. Several clients share source=vscode."""
+    if isinstance(originator, str):
+        name = originator.strip().lower().replace("-", "_").replace(" ", "_")
+        if name in CODEX_CLIENTS:
+            return CODEX_CLIENTS[name]
+    if source in ("cli", "exec", "desktop"):
+        return source
+    return None
 
 
 def finite_number(value, minimum=None):
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
             and math.isfinite(value) and (minimum is None or value >= minimum))
-
-
-def stamp(value):
-    try:
-        result = float(value) if isinstance(value, (float, int)) else datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-        return result if finite_number(result) else None
-    except (ValueError, TypeError, AttributeError, OverflowError):
-        return None
 
 
 def usage(value):
@@ -87,14 +98,16 @@ class _Rollout:
 
     def append_usage(self, key, owner, tid, ts, model, counts, *, root=None, context_known=False):
         self.events.append({"key": key, "thread_id": owner, "root_id": root, "turn_id": tid, "timestamp": ts,
-                            "model": model, "provider": "codex", "reasoning_known": True,
+                            "model": model_group(model), "provider": "codex", "reasoning_known": True,
                             "_context_input_known": context_known, **counts})
 
     def modern(self, p, ts):
         raw_usage = p.get("usage")
-        context_known = isinstance(raw_usage, dict) and finite_number(raw_usage.get("input_tokens"), 0)
+        if not isinstance(raw_usage, dict):
+            raise ValueError("invalid usage record")
+        context_known = finite_number(raw_usage.get("input_tokens"), 0)
         counts = usage(raw_usage)
-        # Modern per-response usage supersedes all legacy counters in the file.
+        # Even a valid empty snapshot switches formats. Malformed usage does not.
         if not self.has_modern:
             self.events.clear()
             self.resets = 0
@@ -126,8 +139,9 @@ class _Rollout:
         self.previous = total
         # A fork can embed historical counters that only establish a baseline.
         if counts["total_tokens"] and (self.forked_at is None or ts >= self.forked_at):
-            key = ("legacy", ts, signature(total), signature(counts))
-            self.append_usage(key, self.sid, self.turn, ts, info.get("model") or self.model, counts)
+            key = ("legacy", self.sid, ts, signature(total), signature(counts))
+            model = info.get("model")
+            self.append_usage(key, self.sid, self.turn, ts, model if isinstance(model, str) and model else self.model, counts)
 
     def event(self, p, ts):
         typ = p.get("type")
@@ -176,13 +190,26 @@ class _Rollout:
             return
         try:
             e = json.loads(raw)
-            p = e.get("payload") or {}
+            if not isinstance(e, dict):
+                raise ValueError("invalid rollout row")
+            p = e.get("payload")
             if not isinstance(p, dict):
-                return
+                raise ValueError("invalid payload")
             ts = stamp(e.get("timestamp"))
             kind = e.get("type")
+            # Do not let a damaged identity become a dict key during aggregation.
+            fields = ("turn_id",)
+            if kind == "token_usage_record":
+                fields = ("turn_id", "thread_id", "session_id", "response_id", "model")
+            elif kind == "turn_context":
+                fields = ("turn_id", "model")
+            elif kind == "session_meta":
+                fields = ("id", "parent_thread_id")
+            if any(p.get(k) is not None and not isinstance(p[k], str) for k in fields):
+                raise ValueError("invalid rollout identity")
             if kind == "session_meta" and not self.meta:
                 self.meta = {k: p.get(k) for k in ("id", "timestamp", "source", "parent_thread_id", "forked_from_id")}
+                self.meta["client"] = codex_client(p.get("originator"), p.get("source"))
                 # Earlier usage may have used the fallback owner or a fork's inherited baseline.
                 if not self.known_meta and (self.events or self.unrecorded_context):
                     return self.meta
@@ -191,7 +218,9 @@ class _Rollout:
                 self.turn = p.get("turn_id") or self.turn
                 self.model = p.get("model") or self.model
                 self.activity(self.turn, ts, self.model)
-            elif kind == "token_usage_record" and ts is not None:
+            elif kind == "token_usage_record":
+                if ts is None:
+                    raise ValueError("invalid usage timestamp")
                 self.modern(p, ts)
             elif kind == "item_completed":
                 self.activity(p.get("turn_id") or e.get("turn_id") or self.turn, ts)
@@ -444,14 +473,13 @@ def calculate_speed_factors(completions, turns, now_ts, in_range, scope_matches,
         result.append({"provider": provider_name, "model": model_name, "samples": group["samples"],
             "context_known_samples": group["context_known_samples"],
             "concurrency": rows(concurrent_bins, group["concurrency"]), "context": rows(context_bins, group["context"])})
-    result.sort(key=lambda row: (-row["samples"], row["provider"], row["model"]))
     return {"min_comparison_samples": 5, "concurrency_pool_samples": len(pool),
             "eligible_samples": sum(row["samples"] for row in result), "excluded_mixed_model_samples": mixed,
             "excluded_unknown_model_samples": unknown, "context_unknown_samples": context_unknown, "groups": result}
 
 
 class UsageIndex:
-    def __init__(self, home, tz="Asia/Shanghai", *, paseo_home=None, claude_home=None, opencode_home=None, opencode_db=None, zcode_home=None, zcode_db=None):
+    def __init__(self, home, tz="Asia/Shanghai", *, paseo_home=None, claude_home=None, opencode_home=None, opencode_db=None, zcode_home=None, zcode_db=None, gemini_home=None, orca_home=None):
         self.home = Path(home).expanduser().resolve()
         self.tz = ZoneInfo(tz)
         self.paseo_home = Path(paseo_home or os.environ.get("PASEO_HOME") or Path.home() / ".paseo").expanduser().resolve()
@@ -461,6 +489,12 @@ class UsageIndex:
         self.zcode_home = Path(zcode_home or Path.home() / ".zcode").expanduser().resolve()
         self.zcode_db = Path(zcode_db).expanduser().resolve() if zcode_db else self.zcode_home / "cli" / "db" / "db.sqlite"
         self.zcode_log_dir = (self.zcode_db.parent.parent / "log" if self.zcode_db.parent.name == "db" and self.zcode_db.parent.parent.name == "cli" else None) if zcode_db else self.zcode_home / "cli" / "log"
+        # Keep isolated imports isolated when a custom Codex root is supplied.
+        default_home = self.home == Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
+        self.gemini_home = Path(gemini_home).expanduser().resolve() if gemini_home else (Path.home() / ".gemini" if default_home else None)
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config").expanduser().resolve()
+        self.orca_home = Path(orca_home).expanduser().resolve() if orca_home else (config_home / "orca" if default_home else None)
+        self.orca_associations = {}
         self.paseo_associations = {}
         self.cache = {}
         self.rollout_checkpoints = {}
@@ -481,12 +515,53 @@ class UsageIndex:
             if base.exists(): files.extend((path, "claude") for path in base.rglob("*.jsonl"))
         except OSError:
             warnings.append("部分代理日志目录无法读取。")
+        self.orca_associations = {}
+        orca_files = set()
+        if self.orca_home:
+            self.orca_associations, notices = orca_links(self.orca_home)
+            warnings.extend(notices)
+        try:
+            brains = []
+            if self.gemini_home:
+                tmp = self.gemini_home / "tmp"
+                for path in tmp.glob("*/chats/session-*.json"):
+                    if not path.with_suffix(".jsonl").is_file():
+                        files.append((path, "gemini"))
+                for pattern in ("*/chats/session-*.jsonl", "*/chats/*/*.jsonl"):
+                    files.extend((path, "gemini") for path in tmp.glob(pattern))
+                brains.append((self.gemini_home / "antigravity" / "brain", False))
+            if self.orca_home:
+                router = self.orca_home.parent / "orca-claude" / "router"
+                for path in router.glob("*/projects/**/*.jsonl"):
+                    files.append((path, "claude"))
+                    orca_files.add(path)
+                brains.extend((path, True) for path in (self.orca_home / "agy-sessions").glob("*/brain"))
+            for brain, via_orca in brains:
+                for logs in sorted(brain.glob("*/.system_generated/logs")):
+                    path = logs / "transcript_full.jsonl"
+                    if not path.is_file():
+                        path = logs / "transcript.jsonl"
+                    if path.is_file():
+                        files.append((path, "antigravity"))
+                        if via_orca:
+                            orca_files.add(path)
+        except OSError:
+            warnings.append("部分 Gemini CLI、Antigravity 或 Orca IDE 日志目录无法读取。")
         present = set()
+        parsers = {"claude": parse_claude, "gemini": parse_gemini, "antigravity": parse_antigravity}
         for path, provider in files:
             present.add(path)
             try:
                 stat = path.stat()
                 version = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+                if provider == "antigravity":
+                    db = timing_db(path)
+                    for source in (db, Path(str(db) + "-wal")):
+                        try:
+                            info = source.stat()
+                            version += (info.st_size, info.st_mtime_ns, info.st_ino)
+                        except FileNotFoundError:
+                            version += (None,)
                 if provider == "codex":
                     previous = self.rollout_checkpoints.get(path)
                     if (previous is None or _rollout_version(stat, path_lookup=True)
@@ -496,7 +571,9 @@ class UsageIndex:
                         stat = checkpoint.stat
                         self.cache[path] = ((stat.st_size, stat.st_mtime_ns, stat.st_ino), checkpoint.rollout.record())
                 elif path not in self.cache or self.cache[path][0] != version:
-                    self.cache[path] = (version, parse_claude(path))
+                    self.cache[path] = (version, parsers[provider](path))
+                if path in orca_files:
+                    self.orca_associations.setdefault((provider, self.cache[path][1]["meta"]["native_session_id"]), None)
             except (OSError, ValueError, TypeError) as exc:
                 self.cache.pop(path, None)
                 self.rollout_checkpoints.pop(path, None)
@@ -511,14 +588,29 @@ class UsageIndex:
             records, notices = parse_zcode(self.zcode_db); warnings.extend(notices)
             for i, rec in enumerate(records): self.cache[("zcode", i)] = (None, rec)
         self.paseo_associations, notices = paseo_links(self.paseo_home); warnings.extend(notices)
-        for _, rec in self.cache.values():
-            m = rec["meta"]; linked = self.paseo_associations.get((m.get("provider", "codex"), m.get("native_session_id", rec["id"])), {})
-            if linked.get("title"): m["paseo_title"] = linked["title"]
-            else: m.pop("paseo_title", None)
+        if any(record.get("_timing_unavailable") for record in self.records()):
+            warnings.append("部分 Antigravity 请求缺少匹配的步骤信息，按创建时间统计用量，不计历史速度，分支历史可能重复。")
         self.scan_warnings = list(dict.fromkeys(warnings))
         self.last_scan = time.monotonic()
 
-    def record_context(self, records):
+    def records(self):
+        records = []
+        mirrors = defaultdict(list)
+        for _, record in self.cache.values():
+            if record["meta"].get("provider") == "antigravity":
+                mirrors[record["id"]].append(record)
+            else:
+                records.append(record)
+        records.extend(merge_mirrors(copies) for copies in mirrors.values())
+        return records
+
+    def linked_title(self, sid, provider):
+        # A retained child can refer to a parent whose log is no longer present.
+        native = sid if provider == "codex" else sid.removeprefix(provider + ":")
+        key = (provider, native)
+        return self.paseo_associations.get(key, {}).get("title") or self.orca_associations.get(key)
+
+    def record_context(self, records, metadata):
         meta = {r["id"]: r for r in records}
         parents = {}; roots = {}
         for owning_only in (True, False):
@@ -532,7 +624,7 @@ class UsageIndex:
             parent = m.get("parent_thread_id") or (spawn.get("parent_thread_id") if isinstance(spawn, dict) else None)
             if not parent:
                 parent = roots.get(sid)
-            if parent and parent != sid: parents[sid] = parent
+            if isinstance(parent, str) and parent and parent != sid: parents[sid] = parent
         for sid, parent in roots.items(): parents.setdefault(sid, parent)
         def root_for(sid):
             current = sid; seen = set()
@@ -542,21 +634,28 @@ class UsageIndex:
                 current = parents[current]
             return sid
         def provider_for(sid): return meta.get(sid, {}).get("meta", {}).get("provider", "codex")
+        @cache
         def origin_for(sid):
             current = sid; seen = set()
+            client = "other"
             while current not in seen:
                 seen.add(current); m = meta.get(current, {}).get("meta", {})
                 provider = m.get("provider", provider_for(sid)); native = m.get("native_session_id", current.removeprefix(provider + ":") if provider != "codex" else current)
                 if (provider, native) in self.paseo_associations: return "paseo"
+                if (provider, native) in self.orca_associations: return "orca"
+                # A parent identifies the interface that started a subagent.
+                # An actual association anywhere in the chain still takes priority.
+                if provider == "codex":
+                    client = m.get("client") or metadata.get(current, {}).get("client") or client
                 if current not in parents: break
                 current = parents[current]
-            return "other"
+            return client
         return meta, root_for, provider_for, origin_for
 
     @staticmethod
     def validate_sources(provider, origin):
         if provider not in {"all", *PROVIDERS}: raise ValueError("代理工具筛选无效")
-        if origin not in {"all", "paseo", "other"}: raise ValueError("Paseo 关联筛选无效")
+        if origin not in {"all", "paseo", "other", *CODEX_CLIENTS.values()}: raise ValueError("会话来源筛选无效")
 
     def metadata(self):
         result = {}
@@ -567,9 +666,14 @@ class UsageIndex:
             try:
                 conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
                 columns = {r[1] for r in conn.execute("PRAGMA table_info(threads)")}
-                selected = [c for c in ("id", "title", "model", "agent_path", "agent_nickname", "archived") if c in columns]
+                if "id" not in columns:
+                    continue
+                selected = [c for c in ("id", "title", "model", "agent_path", "agent_nickname", "archived",
+                                        "originator", "source") if c in columns]
                 for row in conn.execute("SELECT " + ",".join(selected) + " FROM threads"):
-                    d = dict(zip(selected, row)); result[d["id"]] = d
+                    d = dict(zip(selected, row))
+                    d["client"] = codex_client(d.pop("originator", None), d.pop("source", None))
+                    result[d["id"]] = d
             except sqlite3.Error:
                 pass
             finally:
@@ -580,7 +684,7 @@ class UsageIndex:
         index_path = self.home / "session_index.jsonl"
         if index_path.exists():
             try:
-                with index_path.open("r", encoding="utf-8") as stream:
+                with index_path.open("rb") as stream:
                     for line in stream:
                         try:
                             record = json.loads(line)
@@ -606,6 +710,7 @@ class UsageIndex:
             raise ValueError("统计范围必须为 task、all、main、agent 或 review")
         if not isinstance(model, str) or not model or len(model) > 200:
             raise ValueError("模型筛选无效")
+        model = model_group(model)
         now = now or datetime.now(timezone.utc)
         today = now.astimezone(self.tz).date()
         if days == "custom":
@@ -659,19 +764,16 @@ class UsageIndex:
             raise ValueError("统计范围必须为 task、all、main、agent 或 review")
         if not isinstance(model, str) or not model or len(model) > 200:
             raise ValueError("模型筛选无效")
+        model = model_group(model)
         with self.lock:
             self.scan()
             now = now or datetime.now(timezone.utc)
             now_ts = now.timestamp()
-            records = [value[1] for value in self.cache.values()]
+            records = self.records()
             zcode_records = {record["id"]: record for record in records if record["meta"].get("provider") == "zcode"}
             for log_record in parse_zcode_live(self.zcode_log_dir, now, self.zcode_live_cache) if self.zcode_log_dir else []:
                 original = zcode_records.get(log_record["id"])
                 if original is None:
-                    m = log_record["meta"]
-                    linked = self.paseo_associations.get(("zcode", m.get("native_session_id", log_record["id"])), {})
-                    if linked.get("title"): m["paseo_title"] = linked["title"]
-                    else: m.pop("paseo_title", None)
                     records.append(log_record)
                 else:
                     merged = {**original, "live_turns": log_record["live_turns"]}
@@ -711,17 +813,45 @@ class UsageIndex:
                     previous = latest.get(sid)
                     if previous is None or started >= previous["started_at"]:
                         latest[sid] = turn
-            _, root_for, provider_for, origin_for = self.record_context(records)
+            _, root_for, provider_for, origin_for = self.record_context(records, metadata)
 
-            def short_title(sid, category=None):
+            def short_title(sid, category=None, provider=None):
                 info = metadata.get(sid, {})
                 record_meta = meta.get(sid, {}).get("meta", {})
-                title = record_meta.get("paseo_title") or ((info.get("agent_path") or info.get("agent_nickname")) if category == "agent" else None)
-                title = title or info.get("title") or record_meta.get("title") or f"对话 {record_meta.get('native_session_id', sid)[:8]}"
+                provider = provider or provider_for(sid)
+                title = self.linked_title(sid, provider) or ((info.get("agent_path") or info.get("agent_nickname")) if category == "agent" else None)
+                title = title or info.get("title") or record_meta.get("title") or f"对话 {sid.removeprefix(provider + ':')[:8]}"
                 title = " ".join(str(title).split())
                 return title if len(title) <= 120 else title[:119] + "…"
 
-            rows = []; stale_count = 0
+            # Short exchanges may finish entirely between two 10-second polls.
+            # Keep them separate from active counts and use their final duration.
+            recent = []
+            for sid, rec in meta.items():
+                tool = provider_for(sid)
+                if tool not in {"gemini", "antigravity"} or provider not in {"all", tool}:
+                    continue
+                if origin != "all" and origin_for(sid) != origin:
+                    continue
+                category = "agent" if rec.get("is_subagent") or root_for(sid) != sid else "main"
+                if scope not in ("all", "task", category):
+                    continue
+                for done in rec["completed"] + rec.get("_observed_completions", []):
+                    if not 0 <= now_ts - done["timestamp"] < 60:
+                        continue
+                    samples = [e for e in events[sid] if e["turn_id"] == done["turn_id"]]
+                    models = sorted({e["model"] for e in samples})
+                    if not samples or (model != "all" and models != [model]):
+                        continue
+                    output = sum(e["output_tokens"] for e in samples)
+                    recent.append({"provider": tool, "origin": origin_for(sid),
+                        "observed_start": done.get("observed_start", False),
+                        "title": short_title(sid, category), "model": ", ".join(models),
+                        "completed_at": datetime.fromtimestamp(done["timestamp"], self.tz).isoformat(),
+                        "output_tokens": output, "seconds": round(done["seconds"], 3),
+                        "average_tps": round(output / done["seconds"], 2)})
+            recent.sort(key=lambda row: row["completed_at"], reverse=True)
+            rows = []; stale_count = 0; pending_model_count = 0
             for sid, turn in latest.items():
                 if (provider != "all" and provider_for(sid) != provider) or (origin != "all" and origin_for(sid) != origin): continue
                 tid = turn["turn_id"]
@@ -732,8 +862,9 @@ class UsageIndex:
                 contexts = [(ts, name) for ts, name in turn["model_contexts"] if ts <= now_ts]
                 # Later contexts win when their timestamps tie with task_started.
                 current_model = max(enumerate(contexts), key=lambda item: (item[1][0], item[0]))[1][1] if contexts else metadata.get(sid, {}).get("model") or "unknown"
+                current_model = model_group(current_model)
                 models = {event["model"] for event in ledger}
-                if provider_for(sid) == "zcode" and contexts and current_model != "unknown":
+                if contexts and current_model != "unknown":
                     models.add(current_model)
                 if not models:
                     models.add(current_model)
@@ -747,11 +878,13 @@ class UsageIndex:
                     category = "agent" if rid != sid or record.get("is_subagent", False) else "main"
                 if not (scope == "all" or (scope == "task" and category != "review") or scope == category):
                     continue
-                if model != "all" and model not in models:
-                    continue
                 activities = [ts for ts in turn["activities"] if started <= ts <= now_ts]
                 last_activity = max([started, *activities, *(event["timestamp"] for event in ledger)])
                 age = max(0.0, now_ts - last_activity)
+                if model != "all" and model not in models:
+                    if not ledger and models == {"unknown"} and age <= 300:
+                        pending_model_count += 1
+                    continue
                 if age > 86400:
                     stale_count += 1
                     continue
@@ -760,16 +893,24 @@ class UsageIndex:
                 elapsed = max(0.0, now_ts - started)
                 window = min(60.0, elapsed)
                 output = sum(event["output_tokens"] for event in matched)
-                rolling_output = sum(event["output_tokens"] for event in matched if event["timestamp"] > now_ts - window)
+                # The ledger already includes the start of this turn. Only the
+                # 60-second cutoff is exclusive, even with coarse timestamps.
+                cutoff = now_ts - 60
+                rolling_output = sum(e["output_tokens"] for e in matched if e["timestamp"] > cutoff)
+                if any(e.get("_creation_time_only") and e["timestamp"] <= cutoff and e["output_tokens"]
+                       for e in matched):
+                    # A response started before the cutoff but may have finished inside it.
+                    rolling_output = None
                 mixed = len(models) > 1
                 can_measure = bool(matched) and status == "active"
                 average = output / elapsed if can_measure and elapsed > 0 and not (mixed and model != "all") else None
-                rolling = rolling_output / window if can_measure and window > 0 else None
+                rolling = rolling_output / window if can_measure and window > 0 and rolling_output is not None else None
                 last_usage = max((event["timestamp"] for event in matched), default=None)
                 iso = lambda ts: datetime.fromtimestamp(ts, self.tz).isoformat()
                 rows.append({"thread_id": sid, "turn_id": tid, "root_id": rid, "provider": provider_for(sid), "origin": origin_for(sid),
-                    "title": short_title(sid, category), "root_title": short_title(rid), "category": category,
+                    "title": short_title(sid, category), "root_title": short_title(rid, provider=provider_for(sid)), "category": category,
                     "model": ", ".join(sorted(models)) if model == "all" else model, "models": sorted(models),
+                    **({"observed_start": True} if turn.get("observed_start") else {}),
                     "status": status, "started_at": iso(started), "last_activity_at": iso(last_activity),
                     "last_usage_at": iso(last_usage) if last_usage is not None else None,
                     "elapsed_seconds": round(elapsed, 3), "activity_age_seconds": round(age, 3),
@@ -787,12 +928,13 @@ class UsageIndex:
                 "filters": {"scope": scope, "model": model, "provider": provider, "origin": origin},
                 "active_count": sum(row["status"] == "active" for row in rows),
                 "uncertain_count": sum(row["status"] == "uncertain" for row in rows),
-                "stale_count": stale_count, "threads": rows, "warnings": warnings}
+                "pending_model_count": pending_model_count,
+                "stale_count": stale_count, "recent": recent, "threads": rows, "warnings": warnings}
 
     def aggregate(self, days, now=None, scope="task", model="all", start=None, end=None, turn_limit=100, provider="all", origin="all"):
         now = now or datetime.now(timezone.utc)
         today = now.astimezone(self.tz).date()
-        records = [v[1] for v in self.cache.values()]
+        records = self.records()
         metadata = self.metadata()
         meta = {}; seen = set(); events = []; turns = {}; completions = {}
         # Prefer the owning file over its copied history, then recover orphaned copies.
@@ -808,11 +950,17 @@ class UsageIndex:
                 if event["key"] not in seen:
                     seen.add(event["key"]); events.append(event)
         events = [event for event in events if event["timestamp"] <= now.timestamp()]
-        _, root_for, provider_for, origin_for = self.record_context(records)
+        _, root_for, provider_for, origin_for = self.record_context(records, metadata)
 
+        # Count the deduplicated local ledger before applying any saved filters.
+        midnight = datetime.combine(today, datetime.min.time(), self.tz).timestamp()
+        today_all = today_all_cached = 0
         thread_models = defaultdict(set)
         for event in events:
             thread_models[event["thread_id"]].add(event["model"])
+            if event["timestamp"] >= midnight:
+                today_all += event["total_tokens"]
+                today_all_cached += event["cached_input_tokens"]
         def category_for(sid):
             source = meta.get(sid, {}).get("meta", {}).get("source")
             subsource = source.get("subagent") if isinstance(source, dict) else None
@@ -826,11 +974,15 @@ class UsageIndex:
         scoped_events = [event for event in events if scope_matches(event["thread_id"])
             and (provider == "all" or provider_for(event["thread_id"]) == provider)
             and (origin == "all" or origin_for(event["thread_id"]) == origin)]
-        available_models = sorted({event["model"] for event in scoped_events})
+        available_models = {event["model"] for event in scoped_events}
         matched_events = [event for event in scoped_events if model == "all" or event["model"] == model]
         coverage_dates = [datetime.fromtimestamp(event["timestamp"], self.tz).date() for event in matched_events]
-        earliest = min(coverage_dates, default=today)
-        start_date = start if days == "custom" else earliest if days == "all" else today - timedelta(days=int(days) - 1)
+        if days == "all":
+            # The independent trend picker must see the full history of other models.
+            first = min((e["timestamp"] for e in scoped_events), default=now.timestamp())
+            start_date = datetime.fromtimestamp(first, self.tz).date()
+        else:
+            start_date = start if days == "custom" else today - timedelta(days=int(days) - 1)
         end_date = end if days == "custom" else today
         def in_range(timestamp):
             return start_date <= datetime.fromtimestamp(timestamp, self.tz).date() <= end_date
@@ -851,18 +1003,23 @@ class UsageIndex:
             return next((target for lower, upper, target in windows
                          if lower.timestamp() <= timestamp <= upper.timestamp()), None)
         def ensure_session(sid, timestamp, model_name):
+            if sid in sessions:
+                session = sessions[sid]
+                session["first_seen"] = min(session["first_seen"], timestamp)
+                session["last_seen"] = max(session["last_seen"], timestamp)
+                return session
             info = metadata.get(sid, {}); record = meta.get(sid, {}); session_meta = record.get("meta", {})
-            session = sessions.setdefault(sid, {"id": sid, "provider": provider_for(sid), "origin": origin_for(sid), "title": session_meta.get("paseo_title") or info.get("title") or session_meta.get("title") or f"对话 {session_meta.get('native_session_id', sid)[:8]}",
+            sessions[sid] = {"id": sid, "provider": provider_for(sid), "origin": origin_for(sid), "title": self.linked_title(sid, provider_for(sid)) or info.get("title") or session_meta.get("title") or f"对话 {session_meta.get('native_session_id', sid)[:8]}",
                 "model": info.get("model") or model_name, "models": set(),
                 "first_seen": timestamp, "last_seen": timestamp,
                 "is_subagent": record.get("is_subagent", False), "parent_id": session_meta.get("parent_thread_id"),
                 "archived": bool(info.get("archived")), "category": categories.get(sid, "main") + "_tokens",
-                "_turns": [], **blank()})
-            session["first_seen"] = min(session["first_seen"], timestamp)
-            session["last_seen"] = max(session["last_seen"], timestamp)
-            return session
+                "_turns": [], **blank()}
+            return sessions[sid]
         def ensure_model(model_name):
-            return models.setdefault(model_name, {"model": model_name, **blank()})
+            if model_name not in models:
+                models[model_name] = {"model": model_name, **blank()}
+            return models[model_name]
         for i in range(max(0, (end_date - start_date).days + 1)):
             day = str(start_date + timedelta(days=i))
             daily[day] = {"date": day, **blank(), "_sessions": set()}
@@ -897,22 +1054,35 @@ class UsageIndex:
                 continue
             factor_completions[key] = completion
         speed_factors = calculate_speed_factors(factor_completions, turns, now.timestamp(), in_range, scope_matches, provider_for, origin_for, provider, origin, model)
-        today_tokens = sum(event["total_tokens"] for event in matched_events
-                           if datetime.fromtimestamp(event["timestamp"], self.tz).date() == today)
-        for event in matched_events:
+        today_tokens = today_cached = 0
+        model_totals = defaultdict(int)
+        tool_model_totals = defaultdict(int)
+        for event in scoped_events:
+            # Rank before applying the model selection so choosing one doesn't reorder the menu.
+            event_time = datetime.fromtimestamp(event["timestamp"], self.tz)
+            selected_date = start_date <= event_time.date() <= end_date
+            name = event["model"]
+            if days == "all" or selected_date:
+                model_totals[name] += event["total_tokens"]
+                tool_model_totals[provider_for(event["thread_id"]), name] += event["total_tokens"]
+            if model != "all" and name != model:
+                continue
+            if event_time.date() == today:
+                today_tokens += event["total_tokens"]
+                today_cached += event["cached_input_tokens"]
             week = week_target(event["timestamp"])
             if week is not None:
                 add(week, event)
-            if not in_range(event["timestamp"]):
+            if not selected_date:
                 continue
-            hour = hourly[datetime.fromtimestamp(event["timestamp"], self.tz).hour]
+            hour = hourly[event_time.hour]
             for field in FIELDS:
                 hour[field] += event[field]
             hour["request_count"] += 1
             sid = event["thread_id"]; key = (sid, event["turn_id"])
             session = ensure_session(sid, event["timestamp"], event["model"])
             session["models"].add(event["model"])
-            day = daily[str(datetime.fromtimestamp(event["timestamp"], self.tz).date())]
+            day = daily[str(event_time.date())]
             day["_sessions"].add(root_for(sid))
             for target in (summary, session, day, ensure_model(event["model"])):
                 add(target, event)
@@ -979,7 +1149,7 @@ class UsageIndex:
         for sid, thread in sessions.items():
             rid = root_for(sid); info = metadata.get(rid, {})
             group = grouped.setdefault(rid, {"id": rid, "provider": provider_for(sid), "origin": origin_for(sid),
-                "title": meta.get(rid, {}).get("meta", {}).get("paseo_title") or info.get("title") or (sessions.get(rid) or {}).get("title") or meta.get(rid, {}).get("meta", {}).get("title") or f"对话 {rid.removeprefix(provider_for(sid) + chr(58))[:8]}",
+                "title": self.linked_title(rid, provider_for(sid)) or info.get("title") or (sessions.get(rid) or {}).get("title") or meta.get(rid, {}).get("meta", {}).get("title") or f"对话 {rid.removeprefix(provider_for(sid) + chr(58))[:8]}",
                 "models": set(), "first_seen": thread["first_seen"], "last_seen": thread["last_seen"],
                 "is_subagent": False, "parent_id": None, "child_count": 0, "origins": set(),
                 "main_tokens": 0, "agent_tokens": 0, "review_tokens": 0, "_turns": [], **blank()})
@@ -1015,9 +1185,14 @@ class UsageIndex:
                 rows.append({"date": date, **{field: target[field] for field in
                     ("average_turn_tps", "combined_tps", "speed_samples")}})
             return rows
+        available_models = sorted(available_models, key=lambda name: (-model_totals[name], name))
+        speed_factors["groups"].sort(key=lambda row: (
+            -tool_model_totals[row["provider"], row["model"]], row["model"], row["provider"]))
         speed_trends = {"all": speed_series(speed_all),
                         "models": {name: speed_series(days) for name, days in speed_models.items()}}
-        summary.update(session_count=len(grouped), thread_count=len(sessions), today_tokens=today_tokens, **breakdown)
+        summary.update(session_count=len(grouped), thread_count=len(sessions), today_tokens=today_tokens,
+                       today_cached_input_tokens=today_cached, today_all_tokens=today_all,
+                       today_all_cached_input_tokens=today_all_cached, **breakdown)
         finish(summary)
         week_rows = []
         week_fields = ("total_tokens", "output_tokens", "request_count", "speed_output_tokens",
@@ -1043,11 +1218,16 @@ class UsageIndex:
             warnings.append("检测到旧版累计计数重置，重置处按 last_token_usage 计入，可能缺少日志间隙中的用量。")
         if summary["mixed_model_excluded_turn_count"]:
             warnings.append(f"有 {summary['mixed_model_excluded_turn_count']} 个完成轮次包含多个模型；筛选模型后仅计入其用量，不计入速度。")
+        provider_counts = dict.fromkeys(("codex", "claude", "opencode", "zcode"), 0)
+        for _, rec in self.cache.values():
+            name = rec["meta"].get("provider", "codex")
+            provider_counts[name] = provider_counts.get(name, 0) + 1
         return {"generated_at": now.astimezone(self.tz).isoformat(), "timezone": str(self.tz),
                 "range": {"start": str(start_date), "end": str(end_date), "days": days},
                 "filters": {"scope": scope, "scope_label": SCOPES[scope], "model": model, "provider": provider, "origin": origin,
                             "available_models": available_models, "days": days, "start": str(start_date), "end": str(end_date)},
-                "source": {"path": str(self.home), "providers": {"codex": {"files": sum(r["meta"].get("provider", "codex") == "codex" for r in records)}, "claude": {"files": sum(r["meta"].get("provider") == "claude" for r in records)}, "opencode": {"files": sum(r["meta"].get("provider") == "opencode" for r in records)}, "zcode": {"files": sum(r["meta"].get("provider") == "zcode" for r in records)}}, "files": len(records), "sessions": len(meta),
+                "source": {"path": str(self.home), "providers": {name: {"files": count} for name, count in sorted(provider_counts.items())},
+                           **({"orca": True} if self.orca_associations else {}), "files": len(self.cache), "sessions": len(meta),
                     "warnings": warnings, "speed_note": SPEED_NOTE,
                     "coverage": {"earliest_date": str(min(coverage_dates)) if coverage_dates else None,
                                  "latest_date": str(max(coverage_dates)) if coverage_dates else None,
@@ -1055,4 +1235,4 @@ class UsageIndex:
                 "summary": summary, "daily": list(daily.values()), "speed_trends": speed_trends, "speed_factors": speed_factors, "hourly": hourly, "week_over_week": week_over_week,
                 "sessions": sorted(grouped.values(), key=lambda s: s["total_tokens"], reverse=True),
                 "threads": sorted(sessions.values(), key=lambda s: s["total_tokens"], reverse=True),
-                "models": sorted(models.values(), key=lambda m: m["total_tokens"], reverse=True)}
+                "models": sorted(models.values(), key=lambda m: (-m["total_tokens"], m["model"]))}

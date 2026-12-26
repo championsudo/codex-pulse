@@ -4,10 +4,11 @@ import json
 import math
 import re
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-PROVIDERS = {"codex", "claude", "opencode", "zcode"}
+PROVIDERS = {"codex", "claude", "opencode", "zcode", "gemini", "antigravity"}
 
 def timestamp(value):
     try:
@@ -35,6 +36,13 @@ def finite_token(value):
 def number(value):
     return int(value) if finite_token(value) else 0
 
+def model_group(name):
+    """Group Neon effort variants before classifying single- vs mixed-model turns."""
+    if isinstance(name, str) and re.fullmatch(r"gemini-4-neon-(?:minimal|low|medium|high|xhigh)", name):
+        return "gemini-4-neon"
+    return name
+
+
 def identity(provider, native):
     return native if provider == "codex" else f"{provider}:{native}"
 
@@ -47,7 +55,7 @@ def record(provider, native, parent=None):
 def event(provider, native, key, ts, model, tid, inp, out, cached=0, reasoning=0, known=True):
     inp, out = number(inp), number(out)
     return {"key": (provider, native, key), "thread_id": identity(provider, native), "root_id": None,
-        "provider": provider, "turn_id": tid, "timestamp": ts, "model": model or "unknown",
+        "provider": provider, "turn_id": tid, "timestamp": ts, "model": model_group(model) or "unknown",
         "input_tokens": inp, "output_tokens": out, "cached_input_tokens": min(inp, number(cached)),
         "reasoning_output_tokens": min(out, number(reasoning)), "reasoning_known": known, "total_tokens": inp + out}
 
@@ -91,11 +99,17 @@ def parse_claude(path):
     result = record("claude", native, parent); result["malformed"] = malformed
     snapshots = {}; invalid_inputs = {}; live = None; tid = None
     for row in rows:
-        ts = timestamp(row.get("timestamp")); message = row.get("message") or {}
-        if ts is None or not isinstance(message, dict):
-            if ts is None: result["malformed"] += 1
+        message = row.get("message") or {}
+        if not isinstance(message, dict):
             continue
         role = row.get("type") or message.get("role")
+        # Session metadata (e.g. last-prompt and cost-state) is not a timed event.
+        if role not in ("user", "assistant"):
+            continue
+        ts = timestamp(row.get("timestamp"))
+        if ts is None:
+            result["malformed"] += 1
+            continue
         content = message.get("content")
         human = isinstance(content, str) and bool(content.strip()) or isinstance(content, list) and any(isinstance(p, dict) and p.get("type") == "text" and p.get("text") for p in content)
         if role == "user" and human and not row.get("isMeta") and not row.get("isCompactSummary") and not (isinstance(content, list) and any(isinstance(p, dict) and p.get("type") == "tool_result" for p in content)):
@@ -108,22 +122,26 @@ def parse_claude(path):
             result["malformed"] += 1
             continue
         model_name = message.get("model") if isinstance(message.get("model"), str) else "unknown"
-        duplicate_other_turn = mid in snapshots and snapshots[mid]["turn_id"] != tid
+        # A late usage update belongs to the turn that first saw the message,
+        # even when its first snapshot had no token counts.
+        if mid in snapshots:
+            original_tid, original_ts = snapshots[mid]["turn_id"], snapshots[mid]["timestamp"]
+        else:
+            _, original_tid, original_ts = invalid_inputs.get(mid, (None, tid, ts))
+        duplicate_other_turn = original_tid != tid
         if live is not None and not duplicate_other_turn:
             live["activities"].append(ts); live["model_contexts"].append((ts, model_name))
-        u = message.get("usage"); mid = message.get("id")
+        u = message.get("usage")
         valid_usage = isinstance(u, dict) and all(finite_token(u.get(k)) for k in ("input_tokens", "output_tokens")) and all(finite_token(u[k]) for k in ("cache_creation_input_tokens", "cache_read_input_tokens") if k in u)
         if not valid_usage:
             if isinstance(u, dict): result["malformed"] += 1
             if tid is not None and mid not in snapshots: invalid_inputs.setdefault(mid, (result["id"], tid, ts))
-        if valid_usage and isinstance(mid, str) and any(k in u for k in ("input_tokens", "output_tokens")):
+        if valid_usage:
             invalid_inputs.pop(mid, None)
             inp = number(u.get("input_tokens")) + number(u.get("cache_creation_input_tokens")) + number(u.get("cache_read_input_tokens"))
             detail = u.get("output_tokens_details") or {}
             known = isinstance(detail, dict) and finite_token(detail.get("thinking_tokens"))
-            # Duplicate message snapshots retain the originally associated human turn.
-            original_tid = snapshots[mid]["turn_id"] if mid in snapshots else tid
-            event_ts = snapshots[mid]["timestamp"] if duplicate_other_turn else ts
+            event_ts = original_ts if duplicate_other_turn else ts
             snapshots[mid] = event("claude", native, mid, event_ts, model_name, original_tid,
                 inp, u.get("output_tokens"), u.get("cache_read_input_tokens"), detail.get("thinking_tokens") if isinstance(detail, dict) else 0, known)
         if message.get("stop_reason") == "end_turn" and not duplicate_other_turn and valid_usage: end_turn(result, live, ts, update=bool(live and live["terminal_at"]))
@@ -254,21 +272,22 @@ def parse_opencode(path):
                     warnings.append("OpenCode 旧版或未知版本的 token 口径未经确认，已跳过该会话。")
                     continue
                 supported.add(s["id"]); r = record("opencode", s["id"], s.get("parent_id")); r["meta"]["title"] = s.get("title"); records[s["id"]] = r
-            steps = set()
+            steps = {}
             if any(conn.execute(f"SELECT count(*) FROM {table} WHERE NOT json_valid(data)").fetchone()[0] for table in ("message", "part")): warnings.append("部分 OpenCode 记录 JSON 无效，已跳过。")
             query = "SELECT id,session_id,message_id,time_created,json_extract(data,'$.type'),json_extract(data,'$.tokens') FROM part WHERE json_valid(data)"
             for pid, sid, mid, created, typ, token_json in conn.execute(query):
                 if sid not in supported or typ != "step-finish" or not isinstance(pid, str) or not isinstance(mid, str): continue
                 u = opencode_tokens(json_object(token_json)) if token_json else None; ts = timestamp(created)
-                if u and ts is not None:
-                    steps.add((sid, mid))
-                    if sum(u[:2]) > 0: records[sid]["events"].append(event("opencode", sid, "part-" + pid, ts, "unknown", mid, *u))
+                if u and sum(u[:2]) > 0 and ts is not None:
+                    step = event("opencode", sid, "part-" + pid, ts, "unknown", mid, *u)
+                    steps.setdefault((sid, mid), []).append(step)
+                    records[sid]["events"].append(step)
             query = "SELECT id,session_id,time_created,json_extract(data,'$.role'),json_extract(data,'$.tokens'),json_extract(data,'$.modelID'),json_extract(data,'$.time.completed') FROM message WHERE json_valid(data)"
             for mid, sid, created, role, token_json, model, completed_at in conn.execute(query):
                 if sid not in supported or role != "assistant" or not isinstance(mid, str): continue
                 model = model if isinstance(model, str) else "unknown"
-                for e in records[sid]["events"]:
-                    if e["turn_id"] == mid: e["model"] = model or "unknown"
+                for e in steps.get((sid, mid), ()):
+                    e["model"] = model_group(model) or "unknown"
                 u = opencode_tokens(json_object(token_json)) if token_json else None; ts = timestamp(completed_at)
                 if (sid, mid) not in steps and u and sum(u[:2]) > 0 and ts is None: warnings.append("部分 OpenCode 响应用量缺少可信完成时间，已跳过。")
                 if (sid, mid) not in steps and u and sum(u[:2]) > 0 and ts is not None:
@@ -365,7 +384,7 @@ def parse_zcode_live(log_dir, now, cache):
                         if not isinstance(row, dict): continue
                         kind = row.get("event"); sid = row.get("sessionId"); tid = row.get("turnId")
                         ts = timestamp(row.get("timestamp"))
-                        if kind not in activity | terminal | {"turn.started"} or not isinstance(sid, str) or not sid or not isinstance(tid, str) or not tid or ts is None: continue
+                        if not isinstance(kind, str) or kind not in activity | terminal | {"turn.started"} or not isinstance(sid, str) or not sid or not isinstance(tid, str) or not tid or ts is None: continue
                         context = row.get("context")
                         model = context.get("modelId") if isinstance(context, dict) else None
                         if kind == "session.event.persistence.completed" and (not isinstance(context, dict) or context.get("sessionEventType") != "model_request"): continue
@@ -391,3 +410,40 @@ def parse_zcode_live(log_dir, now, cache):
                 live["activities"].append(ts)
                 if model: live["model_contexts"].append((ts, model))
     return list(records.values())
+
+
+def orca_links(home):
+    """Read native handles and display titles, never the journal or configuration."""
+    path = home / "agent-session-domain.db"
+    if not path.is_file():
+        return {}, []
+    sql = """
+        SELECT json_extract(r.record_json, '$.provider') AS provider,
+               CASE json_extract(r.record_json, '$.provider')
+                 WHEN 'codex' THEN json_extract(h.value, '$.handle.threadId')
+                 WHEN 'claude' THEN json_extract(h.value, '$.handle.sessionId')
+                 WHEN 'antigravity' THEN json_extract(h.value, '$.handle.nativeId')
+               END,
+               json_extract(r.record_json, '$.conversationName'),
+               json_extract(r.record_json, '$.providerConversationTitle.providerSessionId'),
+               json_extract(r.record_json, '$.providerConversationTitle.title')
+        FROM agent_session_records r,
+             json_each(r.record_json, '$.providerHandleChain') h
+        WHERE json_valid(r.record_json) AND h.type = 'object'
+          AND (json_extract(h.value, '$.handle.provider') IS NULL
+               OR json_extract(h.value, '$.handle.provider') = json_extract(r.record_json, '$.provider'))
+        ORDER BY json_extract(r.record_json, '$.updatedAt')
+    """
+    links = {}
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as conn:
+            for provider, sid, name, title_sid, fallback in conn.execute(sql):
+                if not isinstance(sid, str) or not sid:
+                    continue
+                title = name.strip() if isinstance(name, str) else ""
+                if not title and title_sid == sid and isinstance(fallback, str):
+                    title = fallback.strip()
+                links[provider, sid] = " ".join(title.split())[:120] or None
+        return links, []
+    except (OSError, sqlite3.Error):
+        return {}, ["Orca IDE 会话关联无法读取，仍按本机日志统计用量。"]

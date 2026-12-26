@@ -9,7 +9,7 @@ Run the commands below from the project root.
 - Python **3.10 or later** and a modern browser.
 - Linux, macOS, or Windows. The launch scripts prefer the project's `.venv`, then look for system Python. They do not automatically download or install dependencies.
 - A working IANA time zone database. Windows usually needs the `tzdata` package; Linux and macOS usually have a system database, or can install `requirements.txt`.
-- Local Codex, Claude Code, supported OpenCode, or Z Code records on this computer. With no logs, the dashboard displays an empty state.
+- Local Codex, Claude Code, supported OpenCode, Z Code, Gemini CLI or Antigravity records on this computer. With no logs, the dashboard displays an empty state.
 
 ## Download and run
 
@@ -63,7 +63,7 @@ Optionally run `systemctl --user enable codex-pulse.service` to start it when th
 
 ## Options and data sources
 
-The dashboard discovers the four agent data directories and Paseo association metadata on the same computer. It does not require a web login, call an official account usage API, or connect to or take over an agent. On another computer it reads that computer's records.
+The dashboard discovers local agent data directories and Paseo / Orca IDE association metadata on the same computer. It does not require a web login, call an official account usage API, or connect to or take over an agent. On another computer it reads that computer's records.
 
 All launch scripts forward options. For example:
 
@@ -80,23 +80,35 @@ bash start.sh --port 8766 --timezone Asia/Shanghai --codex-home "/path/to/.codex
 - `--paseo-home`: Paseo data root; takes precedence over `PASEO_HOME`, otherwise `~/.paseo`. Only `agents/**/*.json` session association metadata and `projects/workspaces.json` workspace metadata are read.
 - `--claude-home`: Claude Code data root; takes precedence over `CLAUDE_CONFIG_DIR`, otherwise `~/.claude`. Reads `projects/**/*.jsonl`, including subagents. Specify the `.claude` root, not `projects` or a JSONL file.
 - `--opencode-home`: OpenCode data root, defaulting to `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode` when `XDG_DATA_HOME` is unset. Reads `opencode.db` there.
+- `--gemini-home` sets the shared Gemini CLI and Antigravity root (default `~/.gemini`).
+- `--orca-home` sets the Orca IDE directory (default `$XDG_CONFIG_HOME/orca` or `~/.config/orca`). When overriding the default Codex root, explicitly specify any of these two roots you want included.
 - `--zcode-home`: Z Code root, default `~/.zcode`; reads `cli/db/db.sqlite`.
 - `--zcode-db`: explicitly specify a Z Code SQLite database, overriding the home default.
 - `--opencode-db`: explicitly specify an OpenCode SQLite database, taking precedence over the default file under `--opencode-home`. The other `--*-home` options take directories.
 - `--timezone`: IANA time zone, default `Asia/Shanghai`; for example, use `UTC` or `Europe/London`. It determines the boundaries of “today” and daily totals.
 - `--open`: open the default browser when running `server.py` directly.
 
-## Paseo and agent support
+## Session sources and agents
+
+The agent identifies the usage ledger. The session source identifies the client or integration. For example, Codex in VS Code has agent Codex and source VS Code. Local Paseo and Orca IDE links take priority. Other Codex sessions use the client recorded in the session log, with the local thread database filling in missing information. Subagents inherit their parent’s client. Each thread keeps one source across resumed history.
+
+The API and CSV use `cli` for interactive Codex CLI, `exec` for non-interactive `codex exec`, `desktop` for Codex Desktop and `vscode` for explicit VS Code clients such as `codex_vscode`. Paseo and Orca IDE use `paseo` and `orca`. An explicit Orca desktop client can also identify Orca. Several clients share `source=vscode`, so this field alone cannot identify VS Code.
+
+原生 / 其他 (`other`) covers ambiguous or unlisted clients. To see every Codex session, select Codex as the agent and 全部来源 (all sources).
+
+### Paseo and agent support
 
 The dashboard reads each agent's local logs and associates sessions using `provider` and `persistence.sessionId` in Paseo `agents` metadata; The allowlisted fields are agent `provider`, `persistence.provider`, `persistence.sessionId`, `workspaceId`, and `title`, plus workspace `workspaceId` and `title`. A nonblank workspace title and agent title appear as “workspace · session” (once if identical); if only one is present it is shown alone. With neither title or a removed association, the original name is used. Paseo does not provide a second token ledger, so association does not add usage again. The dashboard does not read Paseo configuration, credentials or conversation text. It covers only this computer, not remote SSH logs or other agent tools.
 
-Agent tool (all / Codex / Claude Code / OpenCode / Z Code) and Paseo association (all / associated / unassociated) are independent filters. Association applies to the whole session: if an existing session is resumed or taken over, its history is also classified as associated, which does not prove it was originally created by Paseo. “Unassociated” means no matching local metadata was found, not that Paseo was never used. A conversation containing both associated and unassociated main or child threads is marked partially associated (`mixed` in CSV); filtering still uses each thread's actual association. Today's card, historical and live views, and CSV follow these filters; the live view is independent of the date range.
+Use the agent filter for Gemini CLI or Antigravity. Choose Orca IDE under session source to see its tools, or select a specific Gemini model across all tools. Gemini 4 Neon effort levels share the `gemini-4-neon` group. Average speed divides total output by total duration across complete turns. Orca titles update on refresh. Orca links local Codex, Claude Code and Antigravity IDs and includes its dedicated Antigravity and Claude logs. Association adds no second usage ledger. Whole sessions include resumed history. Direct associations precede inherited ones, with Paseo winning ties. Groups spanning sources show `mixed` in CSV. History and CSV use the same filters. Live data and today’s filtered usage ignore the selected dates. Today’s local total includes all records.
 
 | Agent | Usage source and accounting | Historical speed and live status |
 | --- | --- | --- |
 | Codex | `sessions` and `archived_sessions` JSONL; supports existing newer and older usage formats | Calculated when complete turn boundaries exist; recent unfinished log activity permits a live estimate |
 | Claude Code | `projects` JSONL; duplicate snapshots are merged by assistant message ID, retaining the last valid usage | Speed requires a complete record from the user turn start to `end_turn`; tool calls are not treated as new human turns |
 | OpenCode 1.x | SQLite `session` / `message` / `part`; supports the confirmed mutually exclusive token buckets from 1.14.46 onward | Usage only: a completed step is not a completed user turn, so no turn speed or running status is invented |
+| Gemini CLI | JSON or JSONL in `tmp/*/chats`, preferring JSONL for the same name. Tool prompts count as input and thoughts as output | User message to final text reply for complete turns only. Live estimates use logged output from open turns. Completed speeds remain visible for 60 seconds |
+| Antigravity | Local or Orca transcript, preferring the full version. Cache reads count as input | Completed turns require matching step metadata. System-led tasks and Orca continuations are timed from the first verified planning step in each segment. Partial segments stay visible for 60 seconds after completion and are excluded from historical speeds. Select all models while the model name is pending. Without step metadata, usage uses step creation time and copied history may be indistinguishable. Live estimates use logged output from open turns. Completed speeds remain visible for 60 seconds |
 | Z Code | SQLite canonical `model_usage` request ledger; GLM is a model name and can be used by different agents | Historical speed requires a complete successful turn with matching request count and output; live status uses recent log activity |
 | OpenCode 2.x | SQLite `session_v2` / `session_message` (ordinary assistant responses; compaction requests are not covered) | Historical speed requires a user start and an `idle` boundary with `outcome=succeeded`; unfinished turns are not claimed to be running |
 
@@ -116,11 +128,20 @@ For append-only Codex logs, parsing resumes after the last complete line. An unf
 
 These metrics come from local logs and cannot establish remaining official plan quota. “Usage records” (`request_count` in the API) means the number of deduplicated nonzero token usage events, not all API requests. Zero-token events are excluded, consistent with existing Codex accounting. CSV exports use the same usage-event filter.
 
+### Dashboard views
+
+- **用量总览 (Overview)** shows today’s device total alongside today’s filtered usage, the selected range total and its output. Select a model to see its top five conversations, then click a conversation to open its details. Select one day for an hourly trend.
+- **实时监测 (Live)** shows estimated average speed for each active turn and recent logged output rates. The navigation badge counts recently active threads.
+- **速度分析 (Speed)** compares average turn speed with combined throughput. Expand the worked example to see how overlapping turns count.
+- **对话记录 (Conversations)** lets you search by title, model or ID and expand any row. CSV exports use the top filters and cover all pages regardless of list search or sort order.
+
+Views share filters. On narrow screens, use 筛选 to show additional filters. 重置 restores the last seven days and main conversations plus subagents across all models, tools and sources. Use the top controls to switch number formats or themes. The question mark opens accounting notes and source diagnostics.
+
 ### Features
 
 - Today, the last 3 / 7 / 30 / 90 days, all history, or a custom date range.
 - Scope: task usage, all records, main conversations only, subagents only, or automatic approvals only. The default task scope includes main conversations and ordinary subagents, excluding automatic approvals.
-- Filter by agent tool, Paseo association and model; inspect input, cached input, output, recorded reasoning output and daily trends. The cache input ratio is based on token counts, not request hit counts.
+- Filter by agent tool, session source and model to inspect input, cached input, output, recorded reasoning output and daily trends. The cache input ratio is based on token counts, not request hit counts.
 - Main conversation summaries, search and sorting, source contributions, and recent completed-turn details.
 - Separate average turn speed and combined throughput during active periods, with their calculation basis.
 - Speed factors compare complete single-model turns within the same agent and model. Concurrency is the average overlap with observed completed turns, including the turn itself; its pool is independent of filters. Context is approximated by the largest per-request input including cache, not a window percentage; missing, legacy cumulative, or ambiguous cached inputs are excluded. Comparisons require at least five samples in both buckets and a positive baseline. Association is not causation.
@@ -132,7 +153,7 @@ These metrics come from local logs and cannot establish remaining official plan 
 ### Live speed
 
 - **Current turn average** = recorded output tokens in this turn / seconds since the turn started. Time includes thinking, tool execution and waiting. Before the first usage record it displays “waiting for usage.”
-- **Last 60-second recorded rate** = newly recorded output tokens in the recent window / window seconds. If a turn is less than 60 seconds old, its actual elapsed time is used. Zero means no new usage was recorded in the window; it does not mean the model stopped. A batch of output may be recorded only after the next response completes.
+- **Last 60-second recorded rate** = newly recorded output tokens in the recent window / window seconds. If a turn is less than 60 seconds old, its actual elapsed time is used. A dash appears when Antigravity lacks completion timestamps and an output batch could fall on either side of the cutoff. Zero means no new usage was recorded in the window; it does not mean the model stopped. A batch of output may be recorded only after the next response completes.
 - The 10-second refresh reads local logs, not a token-by-token model stream. Usage is written in batches at response completion, so estimates can jump and cannot measure pure model decoding speed.
 - The live view ignores the historical date range but uses the scope, model, agent tool and Paseo filters. When a specific model is selected, only its output is counted; the current turn average is not displayed for mixed-model turns.
 - A turn with no completion, interruption or other terminal event and log activity within five minutes is shown as recently active. Logs are not a heartbeat and cannot confirm that the model is generating at this moment. After five minutes of inactivity the status is unconfirmed and current speed is hidden; residual turns without updates for over 24 hours are omitted.
@@ -160,7 +181,8 @@ The newer/older token format and automatic-approval details below primarily conc
 - With a specific model selected, turns that also used other models are excluded from that model's speed to avoid dividing partial model output by the entire turn duration. Usage is still filtered per response. Usage recorded inside the date range for a turn completed outside it remains in the totals; speed belongs to its completion date, while missing completion times are counted separately.
 - Combined throughput intervals are reconstructed from completion time and log `duration_ms`; they are not continuous model decoding intervals. Parallelism = sum of turn durations / union of intervals. Median time to first token comes from turn-level `time_to_first_token_ms`; it is not pure generation time and should not simply be subtracted from total duration to estimate decoding speed.
 - Conversation details display up to the latest 100 completed turns; the turns CSV exports all qualifying samples. Conversation and daily CSVs include the usage and speed calculation basis for that dimension.
-- Today's card follows scope, model, agent tool and Paseo filters independently of the historical date range. Codex counts only local retained `sessions` and `archived_sessions`; other tools use the sources above. Cloud or other-computer conversations, deleted logs and unsaved logs are outside coverage. Local token records are not plan quota, billing cost or official account totals.
+- Today's local total includes all models, tools, session sources and automated reviews, regardless of filters. The adjacent card always shows today’s usage for the selected model, tool, source and scope. Both ignore the date range. When the filter returns zero despite local activity today, choose “查看今日全部” to select today and clear the usage filters.
+- Overview percentages divide cache reads by total usage. The composition panel divides cache reads by total input. Excluding cache reads leaves uncached input plus output, which does not indicate billed cost. Codex counts only local retained `sessions` and `archived_sessions`; other tools use the sources above. Cloud or other-computer conversations, deleted logs and unsaved logs are outside coverage. Local token records are not plan quota, billing cost or official account totals.
 
 ## Privacy and sharing
 

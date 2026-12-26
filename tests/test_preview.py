@@ -5,6 +5,7 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime
 from http.client import HTTPConnection
 import sys
 from unittest.mock import patch
@@ -52,6 +53,16 @@ class PreviewTests(RolloutTestCase):
                 self.assertEqual(response_headers["Cross-Origin-Resource-Policy"], "same-origin")
                 self.assertEqual(self.get(model="other")[:2], (204, b""))
                 snapshot.assert_not_called()
+
+    def test_preview_expires_at_dashboard_midnight_even_for_fixed_dates(self):
+        query = dict(days="custom", start="2026-10-20", end="2026-10-21")
+        with patch.object(server, "datetime") as clock:
+            clock.now.side_effect = lambda tz: instant.astimezone(tz)
+            instant = datetime.fromisoformat("2026-10-22T15:59:59+00:00")
+            _, fresh, _ = self.get("/api/stats", **query)
+            self.assertEqual(self.get(**query)[:2], (200, fresh))
+            instant = datetime.fromisoformat("2026-10-22T16:00:00+00:00")
+            self.assertEqual(self.get(**query)[:2], (204, b""))
 
     def test_preview_requires_exact_filters_and_loopback_headers(self):
         query = {"days": "custom", "start": "2026-10-20", "end": "2026-10-22", "scope": "main",

@@ -11,6 +11,7 @@ import os
 import sys
 import webbrowser
 from collections import OrderedDict
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
 from pathlib import Path
@@ -49,12 +50,18 @@ def export_csv(snapshot, export_type="sessions"):
         raise ValueError("导出类型必须为 sessions、daily 或 turns")
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
-    common_columns = ["开始日期", "结束日期", "时区", "统计范围", "模型筛选", "代理工具筛选", "Paseo关联筛选"]
+    # Retain the legacy header only for exports with the original two categories.
     filters = snapshot.get("filters", {})
+    legacy_sources = {"paseo", "other"}
+    has_clients = (snapshot.get("source", {}).get("orca")
+                   or filters.get("origin", "all") not in {"all", *legacy_sources}
+                   or any(row["origin"] not in legacy_sources for row in snapshot["threads"]))
+    origin_label = "会话来源" if has_clients else "Paseo关联"
+    common_columns = ["开始日期", "结束日期", "时区", "统计范围", "模型筛选", "代理工具筛选", origin_label + "筛选"]
     common_values = [snapshot["range"]["start"], snapshot["range"]["end"], snapshot["timezone"],
                      filters.get("scope", "task"), filters.get("model", "all"), filters.get("provider", "all"), filters.get("origin", "all")]
     if export_type == "turns":
-        writer.writerow(["代理工具", "Paseo关联", "轮次ID", "线程ID", "所属对话ID", "所属对话标题", "类别", "模型", "完成时间", "输出Token", "轮次秒数", "轮次输出Token每秒", "首Token延迟毫秒", "推理记录完整性", "推理已记录请求数", "推理未单列请求数"] + common_columns)
+        writer.writerow(["代理工具", origin_label, "轮次ID", "线程ID", "所属对话ID", "所属对话标题", "类别", "模型", "完成时间", "输出Token", "轮次秒数", "轮次输出Token每秒", "首Token延迟毫秒", "推理记录完整性", "推理已记录请求数", "推理未单列请求数"] + common_columns)
         turns = [{**turn, "session_id": session["id"], "session_title": session["title"]}
                  for session in snapshot["sessions"] for turn in session["turns"]]
         turns.sort(key=lambda turn: turn["completed_at"], reverse=True)
@@ -63,7 +70,7 @@ def export_csv(snapshot, export_type="sessions"):
                       turn["output_tokens"], turn["duration_seconds"], turn["output_tps"], turn["ttft_ms"], turn.get("reasoning_coverage", "full"), turn.get("reasoning_known_requests", 0), turn.get("reasoning_unknown_requests", 0)]
             writer.writerow([csv_safe(value) if value is not None else "" for value in values + common_values])
     else:
-        prefix = ["代理工具", "Paseo关联", "对话ID", "标题", "模型"] if export_type == "sessions" else ["日期"]
+        prefix = ["代理工具", origin_label, "对话ID", "标题", "模型"] if export_type == "sessions" else ["日期"]
         writer.writerow(prefix + ["总Token", "输入Token", "缓存输入Token", "输出Token", "推理输出Token",
             "平均轮次Token每秒", "合计吞吐Token每秒", "已完成轮次累计秒", "活跃墙钟秒", "平均并行度",
             "有效速度轮次", "观察到轮次", "缺少有效完成时间轮次", "混模型排除轮次", "完成日期在范围外轮次", "首Token等待中位毫秒", "推理记录完整性", "推理已记录请求数", "推理未单列请求数"]
@@ -91,13 +98,17 @@ class Server(ThreadingHTTPServer):
         self.stats_generation = count(1)
         self.stats_inflight = {}
 
+    def preview_key(self, options):
+        # Even a fixed historical range includes today's totals.
+        return datetime.now(self.index.tz).date(), tuple(options.items())
+
     def preview(self, options):
-        key = tuple(options.items())
+        key = self.preview_key(options)
         with self.preview_lock:
             return self.previews.get(key)
 
     def stats(self, options):
-        key = tuple(options.items())
+        key = self.preview_key(options)
         with self.preview_lock:
             generation = next(self.stats_generation)
             active, published = self.stats_inflight.get(key, (0, 0))
@@ -227,13 +238,15 @@ def main():
     parser.add_argument("--opencode-db", default=None, help="显式指定只读 OpenCode SQLite 数据库")
     parser.add_argument("--zcode-home", default=None, help="Z Code 数据目录，默认 ~/.zcode")
     parser.add_argument("--zcode-db", default=None, help="显式指定只读 Z Code SQLite 数据库")
+    parser.add_argument("--gemini-home", help="Gemini CLI 和 Antigravity 的共同根目录，默认 ~/.gemini")
+    parser.add_argument("--orca-home", help="Orca IDE 根目录，默认 ~/.config/orca")
     parser.add_argument("--timezone", default="Asia/Shanghai")
     parser.add_argument("--open", action="store_true", help="同时打开默认浏览器")
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535:
         parser.error("端口必须在 1024–65535 之间")
     try:
-        index = UsageIndex(args.codex_home, args.timezone, paseo_home=args.paseo_home, claude_home=args.claude_home, opencode_home=args.opencode_home, opencode_db=args.opencode_db, zcode_home=args.zcode_home, zcode_db=args.zcode_db)
+        index = UsageIndex(args.codex_home, args.timezone, paseo_home=args.paseo_home, claude_home=args.claude_home, opencode_home=args.opencode_home, opencode_db=args.opencode_db, zcode_home=args.zcode_home, zcode_db=args.zcode_db, gemini_home=args.gemini_home, orca_home=args.orca_home)
     except ZoneInfoNotFoundError:
         parser.error("时区不可用。请用运行本程序的 Python 执行：python -m pip install tzdata（或 python -m pip install -r requirements.txt），然后重试；同时确认 --timezone 使用有效的 IANA 时区，例如 Asia/Shanghai。Linux/macOS 也可安装系统时区数据库。")
     except OSError as exc:

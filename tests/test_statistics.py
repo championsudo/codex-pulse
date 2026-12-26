@@ -126,6 +126,16 @@ class StatisticsTests(RolloutTestCase):
         self.assertEqual(trends['models']['model-b'][0]['speed_samples'], 1)
         self.assertEqual(self.snapshot_at(now, days='7', provider='claude')['speed_trends'], {'all': [], 'models': {}})
 
+    def test_all_time_trend_can_select_an_older_model_without_changing_usage(self):
+        self.write('a.jsonl', [meta('a'), *self.turn('a', 'a', '2026-10-19T00:00:00Z', 10),
+                               *self.turn('a', 'b', '2026-10-21T00:00:00Z', 20, model='model-b')])
+        now = datetime(2026, 10, 21, 4, tzinfo=timezone.utc)
+        selected = self.snapshot_at(now, model='model-b')
+        self.assertEqual(selected['speed_trends'], self.snapshot_at(now)['speed_trends'])
+        self.assertEqual(selected['range']['start'], '2026-10-19')
+        self.assertEqual(selected['source']['coverage']['earliest_date'], '2026-10-21')
+        self.assertEqual(selected['summary']['output_tokens'], 20)
+
     def test_scope_model_provider_origin_filters(self):
         self.write('a.jsonl', [meta('a'), *self.turn('a', 'a', '2026-10-19T00:00:00Z', 10)])
         self.write('b.jsonl', [meta('b', source={'subagent': {'thread_spawn': {}}}),

@@ -30,10 +30,11 @@ class ProviderTests(unittest.TestCase):
         return dict(type='assistant', sessionId='same', timestamp=T+dt, message={'id':mid,'model':'model-c','content':[{'type':'text','text':SECRET}], 'stop_reason':stop,'usage':tokens or {'input_tokens':10,'output_tokens':20}}, **kw)
     def snapshot(self, **kw):
         self.index.last_scan=0; return self.index.snapshot(days=kw.pop('days','all'), now=datetime.fromtimestamp(T+100,timezone.utc),**kw)
-    def codex_log(self, sid='same', parent=None, source=None, root=None):
+    def codex_log(self, sid='same', parent=None, source=None, root=None, originator=None):
         m={'id':sid,'timestamp':T-10}
         if parent:m['parent_thread_id']=parent
         if source:m['source']=source
+        if originator is not None:m['originator']=originator
         p={'thread_id':sid,'response_id':'r-'+sid,'turn_id':'t','model':'model-x','usage':{'input_tokens':3,'output_tokens':7}}
         if root:p['session_id']=root
         return self.write(self.codex/'sessions'/f'{sid}.jsonl',[{'type':'session_meta','timestamp':T,'payload':m},{'type':'event_msg','timestamp':T,'payload':{'type':'task_started','turn_id':'t'}},{'type':'token_usage_record','timestamp':T+3,'payload':p},{'type':'event_msg','timestamp':T+5,'payload':{'type':'task_complete','turn_id':'t'}}])
@@ -49,6 +50,141 @@ class ProviderTests(unittest.TestCase):
             c.execute("INSERT INTO session VALUES('same',NULL,'Demo','1.19.4')")
         return p,c
     def octokens(self):return {'input':10,'output':20,'reasoning':5,'cache':{'read':6,'write':4}}
+    def test_orca_native_handles_and_router_are_not_extra_ledgers(self):
+        orca = self.root / 'orca'
+        orca.mkdir()
+        self.index.orca_home = orca
+        self.codex_log()
+        self.codex_log('child', parent='same')
+        rows = [self.cuser('u'), self.cassistant()]
+        self.write(self.claude/'projects'/'p'/'same.jsonl', rows)
+        self.write(self.root/'orca-claude'/'router'/'r'/'projects'/'p'/'same.jsonl', rows)
+        db = orca/'agent-session-domain.db'
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute('CREATE TABLE agent_session_records (record_json TEXT)')
+            handle = dict(provider='codex', threadId='same')
+            obj = dict(provider='codex', providerHandleChain=[dict(handle=handle)], body=SECRET)
+            conn.execute('INSERT INTO agent_session_records VALUES (?)', (json.dumps(obj),))
+            conn.commit()
+        data = self.snapshot(origin='orca')
+        self.assertEqual(data['summary']['total_tokens'], 50)
+        self.assertEqual(self.snapshot(origin='other')['summary']['total_tokens'], 0)
+        self.assertEqual(self.snapshot(provider='claude')['summary']['total_tokens'], 30)
+        self.assertNotIn(SECRET, json.dumps(data))
+        for kind in ('daily', 'turns', 'sessions'):
+            exported = export_csv(data, kind).decode('utf-8-sig')
+            self.assertIn('会话来源筛选', exported)
+            self.assertIn('orca', exported)
+            self.assertNotIn(SECRET, exported)
+        db.write_bytes(b'invalid')
+        self.assertEqual(self.snapshot(origin='orca')['summary']['total_tokens'], 30)
+        self.assertTrue(any('Orca' in s for s in self.index.scan_warnings))
+        self.assertEqual(self.snapshot()['summary']['total_tokens'], 50)
+
+    def test_gemini_migration_and_antigravity_mirrors(self):
+        self.index.gemini_home = self.root/'gemini'
+        self.index.orca_home = self.root/'orca'
+        chat = self.index.gemini_home/'tmp'/'project'/'chats'/'session-example.jsonl'
+        user = dict(type='user', id='u', timestamp=T, content=SECRET)
+        reply = dict(type='gemini', id='g', timestamp=T+5, model='gemini-test', content=SECRET,
+                     tokens=dict(input=10, output=7, thoughts=3, cached=4, total=20))
+        self.write(chat, [dict(sessionId='same'), user, reply])
+        chat.with_suffix('.json').write_text(json.dumps(dict(sessionId='old', messages=[user,reply])))
+        step = dict(type='PLANNER_RESPONSE', status='DONE', step_index=1, created_at=T+5,
+                    input_tokens=4, output_tokens=3, cache_read_tokens=2, model='gemini-test', body=SECRET)
+        for base in (self.index.gemini_home/'antigravity', self.index.orca_home/'agy-sessions'/'a'):
+            logs = base/'brain'/'same'/'.system_generated'/'logs'
+            self.write(logs/'transcript.jsonl', [step])
+            self.write(logs/'transcript_full.jsonl', [step])
+            self.write(logs/'chunks'/'part.jsonl', [step])
+        data = self.snapshot(model='gemini-test')
+        self.assertEqual(data['summary']['total_tokens'], 29)
+        self.assertEqual(data['source']['providers']['gemini']['files'], 1)
+        self.assertEqual(self.snapshot(provider='gemini')['summary']['average_turn_tps'], 2)
+        self.assertEqual(self.snapshot(provider='antigravity', origin='orca')['summary']['total_tokens'], 9)
+        self.assertNotIn(SECRET, json.dumps(data))
+        self.assertNotIn(SECRET, json.dumps(list(self.index.cache.values())))
+        self.assertFalse(self.index.live_snapshot(now=NOW, provider='gemini')['threads'])
+        chat.unlink()
+        self.assertEqual(self.snapshot(provider='gemini')['sessions'][0]['id'], 'gemini:old')
+
+    def test_codex_client_sources_and_filter_totals(self):
+        # Desktop, TUI, and several app-server clients all emit source=vscode.
+        cases = [
+            ('vscode', 'Codex Desktop', 'desktop'),
+            ('vscode', 'codex-tui', 'cli'),
+            ('vscode', 'codex_vscode', 'vscode'),
+            ('vscode', 'orca_desktop', 'orca'),
+            ('vscode', 'codex_cli_rs', 'other'),
+            ('vscode', None, 'other'),
+            ('cli', 'codex_cli_rs', 'cli'),
+            ('exec', 'codex_exec', 'exec'),
+            ('exec', None, 'exec'),
+            (None, SECRET, 'other'),
+            (None, [SECRET], 'other'),
+        ]
+        expected = {}
+        for i, (source, originator, origin) in enumerate(cases):
+            sid = f'client-{i}'
+            self.codex_log(sid, source=source, originator=originator)
+            expected[sid] = origin
+        all_data = self.snapshot()
+        self.assertEqual({r['id']: r['origin'] for r in all_data['threads']}, expected)
+        self.assertNotIn(SECRET, json.dumps(all_data))
+        self.assertNotIn(SECRET, json.dumps(list(self.index.cache.values())))
+        for origin in set(expected.values()):
+            with self.subTest(origin=origin):
+                data = self.snapshot(origin=origin)
+                total = 10 * list(expected.values()).count(origin)
+                self.assertEqual(data['summary']['total_tokens'], total)
+                self.assertEqual(data['summary']['today_tokens'], total)
+                self.assertEqual(data['summary']['today_all_tokens'], len(cases) * 10)
+                self.assertEqual({r['origin'] for r in data['sessions']}, {origin})
+                self.assertEqual({t['origin'] for r in data['sessions'] for t in r['turns']}, {origin})
+        for kind in ('sessions', 'turns', 'daily'):
+            csv_rows = csv.DictReader(io.StringIO(export_csv(self.snapshot(origin='desktop'), kind).decode('utf-8-sig')))
+            row, = csv_rows
+            self.assertEqual(row['会话来源筛选'], 'desktop')
+            if kind != 'daily':
+                self.assertEqual(row['会话来源'], 'desktop')
+
+    def test_client_database_fallback_and_precedence(self):
+        self.codex_log('editor', source='vscode')
+        self.codex_log('app', originator='Codex Desktop', source='vscode')
+        self.codex_log('script')
+        self.codex_log('unknown')
+        with closing(sqlite3.connect(self.codex/'state_5.sqlite')) as db:
+            db.execute('CREATE TABLE threads(id TEXT, source TEXT, originator TEXT)')
+            db.executemany('INSERT INTO threads VALUES (?,?,?)', [
+                ('editor', 'vscode', 'codex_vscode'), ('app', 'vscode', 'codex_vscode'),
+                ('script', 'exec', None), ('unknown', 'vscode', SECRET)])
+            db.commit()
+        data = self.snapshot()
+        self.assertEqual({t['id']:t['origin'] for t in data['threads']},
+                         {'editor':'vscode', 'app':'desktop', 'script':'exec', 'unknown':'other'})
+        self.assertNotIn(SECRET, json.dumps(self.index.metadata()))
+        self.assertNotIn(SECRET, json.dumps(data))
+
+    def test_client_parent_and_link_priority_in_live_and_history(self):
+        self.codex_log('parent', source='vscode', originator='Codex Desktop')
+        path = self.codex_log('child', parent='parent', source={'subagent':{}}, originator='codex_exec')
+        with path.open('a') as stream:
+            stream.write(json.dumps({'type':'event_msg', 'timestamp':T+20,
+                                     'payload':{'type':'task_started', 'turn_id':'live'}})+'\n')
+        def check(origin):
+            snapshot = self.snapshot(origin=origin)
+            self.assertEqual(snapshot['summary']['total_tokens'], 20)
+            self.assertEqual(snapshot['sessions'][0]['origin'], origin)
+            live = self.index.live_snapshot(now=datetime.fromtimestamp(T+30, timezone.utc), origin=origin)
+            thread, = live['threads']
+            self.assertEqual((thread['thread_id'], thread['origin']), ('child', origin))
+            self.assertFalse(self.index.live_snapshot(now=datetime.fromtimestamp(T+30, timezone.utc),
+                                                      origin='exec')['threads'])
+        check('desktop')
+        self.link('codex', 'parent')
+        check('paseo')
+        self.assertEqual(self.snapshot(origin='desktop')['summary']['total_tokens'], 0)
+
     def test_provider_collision_filters_and_csv(self):
         self.codex_log(); self.write(self.claude/'projects'/'p'/'same.jsonl',[self.cuser('u'),self.cassistant()]);self.link('claude')
         data=self.snapshot(); self.assertEqual(data['summary']['total_tokens'],40)
@@ -206,6 +342,30 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual((f['eligible_samples'],f['context_unknown_samples'],g['context_known_samples']),(2,1,1))
         self.assertEqual([row['samples'] for row in g['context']],[0,1,0,0])
 
+    def test_claude_late_usage_cannot_close_the_next_turn(self):
+        missing = self.cassistant('m1', dt=5, stop='tool_use')
+        del missing['message']['usage']
+        self.write(self.claude/'projects'/'p'/'same.jsonl', [
+            self.cuser('old'), missing, self.cassistant('m2', dt=10),
+            self.cuser('new', dt=30), self.cassistant('m1', dt=35)])
+        data = self.snapshot()
+        completed, = data['sessions'][0]['turns']
+        self.assertEqual((completed['id'], completed['output_tokens']), ('old', 40))
+        live, = self.index.live_snapshot(now=datetime.fromtimestamp(T+40, timezone.utc))['threads']
+        self.assertEqual((live['turn_id'], live['request_count']), ('new', 0))
+
+    def test_opencode_empty_step_does_not_mask_completed_message(self):
+        _, c = self.db()
+        self.addCleanup(c.close)
+        zero = {'input': 0, 'output': 0, 'reasoning': 0, 'cache': {'read': 0, 'write': 0}}
+        c.execute('INSERT INTO part VALUES(?,?,?,?,?)', ('p', 'same', 'm', T*1000,
+                  json.dumps({'type': 'step-finish', 'tokens': zero})))
+        c.execute('INSERT INTO message VALUES(?,?,?,?)', ('m', 'same', T*1000, json.dumps({
+            'role': 'assistant', 'modelID': 'example', 'time': {'completed': T*1000}, 'tokens': self.octokens()})))
+        c.commit()
+        data = self.snapshot(provider='opencode', model='example')
+        self.assertEqual((data['summary']['total_tokens'], data['summary']['request_count']), (45, 1))
+
     def test_claude_subagent_parent_and_coverage(self):
         self.write(self.claude/'projects'/'p'/'same.jsonl',[self.cuser('u'),self.cassistant(tokens={'input_tokens':1,'output_tokens':2,'output_tokens_details':{'thinking_tokens':0}})])
         self.write(self.claude/'projects'/'p'/'same'/'subagents'/'agent-child.jsonl',[self.cuser('u',agentId='child'),self.cassistant(agentId='child')]);self.link('claude')
@@ -272,6 +432,19 @@ class ProviderTests(unittest.TestCase):
     def test_claude_old_message_replay_preserves_event_date(self):
         self.write(self.claude/'projects'/'p'/'same.jsonl',[self.cuser('u'),self.cassistant(),self.cuser('new',dt=30),self.cassistant(dt=90000)])
         d=self.snapshot();self.assertEqual(d['summary']['total_tokens'],30);self.assertEqual(d['summary']['speed_samples'],1)
+
+    def test_untimed_claude_metadata_is_not_a_corrupt_usage_record(self):
+        rows = [dict(type=kind, sessionId="same", body=SECRET)
+                for kind in ("last-prompt", "atis-latch", "cost-state")]
+        path = self.write(self.claude/"projects"/"p"/"same.jsonl",
+                          [self.cuser("u"), *rows, self.cassistant()])
+        rec = parse_claude(path)
+        self.assertEqual(rec["malformed"], 0)
+        self.assertNotIn(SECRET, json.dumps(rec))
+        data = self.snapshot()
+        self.assertEqual(data["summary"]["total_tokens"], 30)
+        self.assertEqual(data["summary"]["average_turn_tps"], 2)
+        self.assertEqual(data["source"]["warnings"], [])
 
     def test_bad_timestamp_isolated_and_warned(self):
         self.write(self.claude/'projects'/'p'/'same.jsonl',[self.cuser('u'),self.cassistant(),{**self.cassistant('bad'),'timestamp':-1e100}])

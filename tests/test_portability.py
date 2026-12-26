@@ -43,7 +43,7 @@ class PortabilityTests(unittest.TestCase):
                     patch("builtins.print"):
                 server_type.return_value.serve_forever.side_effect = KeyboardInterrupt
                 self.assertEqual(server.main(), 0)
-                index_type.assert_called_once_with(home, "UTC", paseo_home=None, claude_home=None, opencode_home=None, opencode_db=None, zcode_home=None, zcode_db=None)
+                index_type.assert_called_once_with(home, "UTC", paseo_home=None, claude_home=None, opencode_home=None, opencode_db=None, zcode_home=None, zcode_db=None, gemini_home=None, orca_home=None)
                 server_type.assert_called_once_with(18765, index_type.return_value)
                 server_type.return_value.server_close.assert_called_once_with()
 
@@ -56,7 +56,7 @@ class PortabilityTests(unittest.TestCase):
                     patch("builtins.print"):
                 server_type.return_value.serve_forever.side_effect = KeyboardInterrupt
                 self.assertEqual(server.main(), 0)
-                index_type.assert_called_once_with(home, "UTC", paseo_home=None, claude_home=None, opencode_home=None, opencode_db=None, zcode_home=None, zcode_db=None)
+                index_type.assert_called_once_with(home, "UTC", paseo_home=None, claude_home=None, opencode_home=None, opencode_db=None, zcode_home=None, zcode_db=None, gemini_home=None, orca_home=None)
 
     def test_invalid_port_fails_before_reading_any_home(self):
         with patch.object(sys, "argv", ["server.py", "--port", "80"]), \
@@ -109,13 +109,15 @@ class PortabilityTests(unittest.TestCase):
                                      "PYTHONIOENCODING": "cp1252"})
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertIn(b"--codex-home", result.stdout)
+        self.assertIn(b"--gemini-home", result.stdout)
+        self.assertIn(b"--orca-home", result.stdout)
         self.assertNotIn(b"UnicodeEncodeError", result.stderr)
 
     def test_launcher_runs_from_another_directory_with_spaces_in_project_path(self):
         with tempfile.TemporaryDirectory(prefix="codex pulse project ") as temporary:
             project = Path(temporary) / "project with spaces"
             project.mkdir()
-            for name in ("server.py", "usage.py", "providers.py", "start.sh", "start.cmd"):
+            for name in ("server.py", "usage.py", "providers.py", "gemini.py", "agy_parser.py", "start.sh", "start.cmd"):
                 shutil.copyfile(ROOT / name, project / name)
             if os.name == "nt":
                 command = [str(project / "start.cmd"), "--help"]
@@ -128,5 +130,7 @@ class PortabilityTests(unittest.TestCase):
                                     timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertIn(b"--codex-home", result.stdout)
+        self.assertIn(b"--gemini-home", result.stdout)
+        self.assertIn(b"--orca-home", result.stdout)
         self.assertIn(b"--timezone", result.stdout)
         self.assertIn(b"--port", result.stdout)
