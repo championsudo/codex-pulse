@@ -1,4 +1,5 @@
 Codex Pulse
 
-安装、跨平台启动、Gemini CLI、Antigravity、Orca IDE 与 Z Code / GLM 支持、功能与统计口径请阅读 README.md（英文版 README.en.md）。
-本地数据读取范围及共享前注意事项请阅读 PRIVACY.md。
+Ubuntu 安装和日常启动请见 README.md，英文版见 README.en.md。
+登录自启动、升级、排障、Windows 和各工具统计范围请见 docs/guide.zh-CN.md 或 docs/guide.en.md。
+分享截图和导出文件前请阅读 PRIVACY.md。

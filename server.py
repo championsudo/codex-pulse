@@ -248,7 +248,7 @@ def main():
     try:
         index = UsageIndex(args.codex_home, args.timezone, paseo_home=args.paseo_home, claude_home=args.claude_home, opencode_home=args.opencode_home, opencode_db=args.opencode_db, zcode_home=args.zcode_home, zcode_db=args.zcode_db, gemini_home=args.gemini_home, orca_home=args.orca_home)
     except ZoneInfoNotFoundError:
-        parser.error("时区不可用。请用运行本程序的 Python 执行：python -m pip install tzdata（或 python -m pip install -r requirements.txt），然后重试；同时确认 --timezone 使用有效的 IANA 时区，例如 Asia/Shanghai。Linux/macOS 也可安装系统时区数据库。")
+        parser.error("时区不可用。请确认 --timezone 使用有效的 IANA 时区，例如 Asia/Shanghai。用运行面板的 Python 执行 python -m pip install tzdata 或 python -m pip install -r requirements.txt 后重试。Ubuntu 也可安装系统软件包 tzdata。")
     except OSError as exc:
         print(f"无法初始化数据源（{exc}）。请检查实际错误信息和运行环境。", file=sys.stderr)
         return 1
