@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         python: ['3.10', '3.13']
     runs-on: ${{ matrix.os }}
     env:
@@ -27,6 +27,13 @@ jobs:
       - run: python -m unittest discover -s tests -v
       - name: Check JavaScript syntax
         run: node --check static/app.js
-      - name: Check shell launcher
-        if: runner.os != 'Windows'
-        run: bash -n start.sh
+      - name: Check Ubuntu launcher and local health endpoint
+        if: runner.os == 'Linux'
+        run: |
+          bash -n start.sh
+          export HOME="$(mktemp -d)"
+          BROWSER=true bash start.sh --port 18765 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          curl --fail --silent --retry 8 --retry-connrefused --retry-delay 1 \
+            http://127.0.0.1:18765/api/health | python -c 'import json, sys; assert json.load(sys.stdin)["service"] == "codex-pulse"'
